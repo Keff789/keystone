@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 from .config import normalize_camera_id
 from .enhancer import enhance_plate_crop, laplacian_variance
+from .npu_runtime import NpuGraph
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -1077,6 +1078,7 @@ class LicensePlateRecognizer:
         label: str,
         allow_coreml: bool = False,
         allow_migraphx: bool = False,
+        npu_graph: NpuGraph | None = None,
     ) -> Any:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
@@ -1103,6 +1105,7 @@ class LicensePlateRecognizer:
             allow_coreml=allow_coreml,
             label=label,
             verify=verify,
+            npu_graph=npu_graph,
         )
         return sess
 
@@ -1113,6 +1116,7 @@ class LicensePlateRecognizer:
             # OCR batches a varying number of plates, and MIGraphX recompiles for each shape
             allow_migraphx=True,
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
+            npu_graph=NpuGraph("yolox", self.detector_spec.input_size, decoded=self.detector_spec.decoded),
         )
         ocr = self._load_verified(
             self.ocr_spec, label=f"lpr:ocr:{self.ocr_spec.key}"

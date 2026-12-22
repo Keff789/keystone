@@ -2,5 +2,5 @@
   "title": "Hardware",
   "icon": "Cpu",
   "defaultOpen": false,
-  "pages": ["sizing", "intel", "nvidia", "amd", "apple-silicon", "macos-inference-benchmark", "coreai-clip"]
+  "pages": ["sizing", "intel", "nvidia", "amd", "apple-silicon", "npu", "macos-inference-benchmark", "coreai-clip"]
 }

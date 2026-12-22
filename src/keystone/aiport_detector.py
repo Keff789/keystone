@@ -36,6 +36,7 @@ from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
+from .npu_runtime import NpuGraph
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -271,6 +272,7 @@ class YoloxDetector:
             # The CoreML speedup for YOLOX required the ALL compute-unit setting.
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
             label=f"aiport:{self.variant}",
+            npu_graph=NpuGraph("yolox", self.input_size),
         )
         self._input_name = self._session.get_inputs()[0].name
         LOG.info(

@@ -14,6 +14,8 @@ Hardware acceleration for ONNX Runtime inference and AI Port FFmpeg decode. Inst
 | `enabled` | `true` | `KEYSTONE_ACCEL_ENABLED` | `false` forces CPU inference and software decoding and disables hardware transcoding |
 | `provider` | `auto` | `KEYSTONE_ACCEL_PROVIDER` | `auto`, `cpu`, `openvino`, `coreml`, `cuda` or `migraphx`. CUDA and MIGraphX require an explicit selection. |
 | `cpu_models` | `[]` | `KEYSTONE_ACCEL_CPU_MODELS` | Model labels from the `inference` section of `/api/status` to keep on the CPU, for example `["face:w600k_r50"]`. Comma-separated in the variable. |
+| `npu_models` | `{}` | — | Model labels mapped to a model compiled for an NPU: a `.hef` (Hailo) or `.dxnn` (DEEPX) file, or its `http://` URL on an NPU server. Supports the YOLOX, SCRFD, plate detector and CLIP image models. See [Hailo and DEEPX](/docs/hardware/npu/). |
+| `npu_token` | empty | `KEYSTONE_ACCEL_NPU_TOKEN` | Bearer token for `http://` entries in `npu_models` |
 | `openvino_device` | `AUTO:GPU,CPU` | `KEYSTONE_ACCEL_OPENVINO_DEVICE` | `GPU`, `NPU`, `CPU`, `AUTO:GPU,CPU` or `AUTO:NPU,GPU,CPU`. Keystone drops CPU from `AUTO` lists: `AUTO` runs models on the GPU or NPU it finds, and on ONNX Runtime's CPU provider when there is none. `CPU` uses OpenVINO's CPU plugin, which can use several GB more memory. On Intel xe GPUs with OpenVINO 2025.4 and several GPUs, or a GPU and an NPU, set `GPU` (or `GPU.1`) directly. |
 | `openvino_cache_dir` | `<state_dir>/ov_cache` | `KEYSTONE_ACCEL_OPENVINO_CACHE_DIR` | Persists compiled GPU/NPU blobs across restarts |
 | `openvino_precision` | `FP16` | `KEYSTONE_ACCEL_PRECISION` | `FP16`, `FP32` or `ACCURACY`. Applied on GPU/NPU, omitted on CPU. |

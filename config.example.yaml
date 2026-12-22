@@ -177,6 +177,10 @@ acceleration:
   enabled: true                     # Set false for CPU inference and software video decode
   provider: auto                    # auto | cpu | openvino | coreml | cuda | migraphx (CUDA and MIGraphX require an explicit selection)
   cpu_models: []                    # Optional model labels from /api/status inference, e.g. ["face:w600k_r50"]
+  # npu_models:                     # Models compiled ahead of time for a Hailo (.hef) or DEEPX (.dxnn) NPU
+  #   "aiport:yolox_tiny": /state/npu/yolox_tiny.hef
+  #   "face:scrfd_2.5g": http://192.0.2.20:8099/v1/models/scrfd.hef  # python -m keystone.npu_server
+  # npu_token: ""                   # Bearer token for http:// entries
   openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)

@@ -43,6 +43,7 @@ from PIL import Image, ImageOps
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, FacesConfig
+from .npu_runtime import NpuGraph
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -1235,6 +1236,10 @@ class FaceAnalyzer:
                     # Both SCRFD exports benefited at Keystone's 640px input size.
                     allow_coreml=self.config.detector != "yunet" and self.config.det_size == 640,
                     label=f"face:{self.config.detector}",
+                    npu_graph=(
+                        NpuGraph("scrfd", self.config.det_size, mean=127.5, std=128.0)
+                        if self.config.detector != "yunet" else None
+                    ),
                 )
                 rec_sess, _ = create_onnx_session(
                     rec_path,

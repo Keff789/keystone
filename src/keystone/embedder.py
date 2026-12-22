@@ -29,6 +29,7 @@ from .coreai_clip import (
     COREAI_PROVIDER,
     CoreAIVisionSession,
 )
+from .npu_runtime import NpuGraph
 from .ort_runtime import (
     CPU_EP,
     MIGRAPHX_EP,
@@ -179,6 +180,11 @@ def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
     return _l2_normalize(values, expected_dim)
 
 
+def _clip_normalization(model: str) -> tuple[Any, Any]:
+    """Channel mean and standard deviation of 0..1 pixels for a CLIP profile."""
+    return (0.5, 0.5) if model == LAION_CLIP_MODEL else (_CLIP_MEAN, _CLIP_STD)
+
+
 def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -> np.ndarray:
     """CLIP ViT-L/14 preprocessing: shortest side 224 bicubic, center crop, normalize CHW."""
     rgb = img.convert("RGB")
@@ -193,7 +199,7 @@ def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -
     top = (rh - CLIP_IMAGE_SIZE) // 2
     rgb = rgb.crop((left, top, left + CLIP_IMAGE_SIZE, top + CLIP_IMAGE_SIZE))
     pixels = np.asarray(rgb, dtype=np.float32) / 255.0
-    mean, std = (0.5, 0.5) if model == LAION_CLIP_MODEL else (_CLIP_MEAN, _CLIP_STD)
+    mean, std = _clip_normalization(model)
     pixels = (pixels - mean) / std
     return pixels.transpose(2, 0, 1)
 
@@ -359,6 +365,10 @@ class ClipOnnxEmbedder:
                 _download_file(url, target, expected_sha256=expected_sha256)
 
     def _load_clip_session(self, path: Path, *, encoder: str) -> tuple[GuardedSession, str]:
+        npu_graph = None
+        if encoder == "vision":
+            mean, std = _clip_normalization(self.clip_model)
+            npu_graph = NpuGraph("embedding", CLIP_IMAGE_SIZE, mean=mean * 255, std=std * 255)
         sess, provider = create_onnx_session(
             path,
             threads=self.config.threads,
@@ -370,6 +380,7 @@ class ClipOnnxEmbedder:
             allow_migraphx=encoder == "vision",
             openvino_require_finite=True,
             label=f"clip:{encoder}",
+            npu_graph=npu_graph,
         )
         if provider == CPU_EP:
             return sess, provider

@@ -30,6 +30,7 @@ from keystone_perception.onnx_models import _cpu_isa, _probe_run
 
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_videotoolbox as probe_videotoolbox
+from .npu_runtime import NpuGraph, NpuSession, npu_provider
 
 if TYPE_CHECKING:
     from .config import AccelerationConfig
@@ -1273,6 +1274,7 @@ def create_onnx_session(
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
     allow_spinning: bool = True,
+    npu_graph: NpuGraph | None = None,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
@@ -1281,6 +1283,7 @@ def create_onnx_session(
     ``verify`` runs before the model file is reopened to rebuild a CUDA or MIGraphX
     session after a fallback; it raises to keep the session on CPU.
     ``allow_spinning=False`` stops idle intra-op threads from busy-waiting.
+    ``npu_graph`` lets ``acceleration.npu_models`` replace this model with a compiled artifact.
     """
     import onnxruntime as ort
 
@@ -1369,6 +1372,21 @@ def create_onnx_session(
                 fallback_reason = f"Session initialization failed: {exc}"
         LOG.warning("%s for %s: %s Using CPU.", ep, tag, fallback_reason)
         return None
+
+    npu_model = getattr(acceleration, "npu_models", {}).get(tag) if acceleration is not None else None
+    if npu_model and npu_graph is not None and not forces_cpu(acceleration, tag):
+        def create_npu() -> Any:
+            return NpuSession(npu_model, npu_graph, token=acceleration.npu_token)
+
+        requested_provider = npu_provider(npu_model)
+        try:
+            return GuardedSession(
+                create_npu(), label=tag, provider=requested_provider, cpu_fallback=create_cpu,
+                accelerated_factory=lambda: create_npu().warm_up(),
+            ), requested_provider
+        except Exception as exc:
+            fallback_reason = f"Session initialization failed: {exc}"
+            LOG.warning("%s for %s: %s", requested_provider, tag, fallback_reason)
 
     if allow_cuda and provider_mode == "cuda":
         result = try_accelerated(CUDA_EP, lambda: {

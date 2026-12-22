@@ -1,0 +1,63 @@
+---
+title: Hailo and DEEPX NPUs
+searchTitle: Run Keystone's models on a Hailo or DEEPX NPU
+description: Run detection, face, plate and search models compiled for a Hailo-8, Hailo-10H or DEEPX DX-M1, in Keystone's own computer or on another one.
+---
+
+Keystone can run its image models on an M.2 NPU instead of the CPU. The NPU can be in the computer that runs Keystone, or in another one on your network, such as a small ARM board. This is an advanced option: you compile the models yourself with the vendor's tools.
+
+| NPU | Compiled file | Runtime |
+| --- | --- | --- |
+| Hailo-8, Hailo-8L | `.hef` | HailoRT 4 with its Python package |
+| Hailo-10H | `.hef` | HailoRT 5 with its Python package |
+| DEEPX DX-M1 | `.dxnn` | DX-RT with `dx_engine` |
+
+## Models [#models]
+
+| Label | Model | Input size | Normalization to compile in |
+| --- | --- | --- | --- |
+| `aiport:yolox_tiny`, `aiport:yolox_s`, … | AI Port detector | 416 for `yolox_tiny`, else 640 | None (BGR, 0–255) |
+| `face:scrfd_2.5g`, `face:scrfd_500m` | Face detector | 640 | Mean 127.5, standard deviation 128 |
+| `lpr:det:yolox_tiny`, `lpr:det:yolox_s` | Plate detector | 640 | None (BGR, 0–255) |
+| `clip:vision` | Search image encoder | 224 | The profile's own CLIP mean and standard deviation |
+
+Compile from the ONNX file that Keystone downloads to `<state_dir>/models`. The compiled model must take one raw `uint8` image in height, width, channel order. For YOLOX and SCRFD on Hailo, end the graph at the last convolutions, before the outputs are reshaped. Keystone rebuilds the ONNX outputs.
+
+Check the results of a compiled model against the ONNX model before you rely on it. `scripts/npu/bench.py` compares detections and embeddings. Quantization can break a model without any error, and CLIP vectors that drift too far make search worse.
+
+## NPU in the same computer [#local]
+
+Install the vendor's runtime and Python package into Keystone's environment, then map each label to its file:
+
+```yaml title="config.yaml"
+acceleration:
+  npu_models:
+    "aiport:yolox_tiny": /var/lib/keystone/npu/yolox_tiny.hef
+```
+
+## NPU in another computer [#remote]
+
+Run the NPU server there. It needs Keystone's code, NumPy and the vendor's Python package:
+
+```bash
+pip install --no-deps keystone/ && pip install numpy
+KEYSTONE_NPU_TOKEN=<token> python -m keystone.npu_server --models /srv/npu-models --host 192.0.2.20
+```
+
+Then use URLs in Keystone's config:
+
+```yaml title="config.yaml"
+acceleration:
+  npu_token: <token>
+  npu_models:
+    "aiport:yolox_tiny": http://192.0.2.20:8099/v1/models/yolox_tiny.hef
+    "clip:vision": http://192.0.2.20:8099/v1/models/clip_vision.hef
+```
+
+Images travel unencrypted, so keep the server on a trusted network. `GET /v1/models` lists each model with its run count, last latency and last error.
+
+HailoRT 4 and HailoRT 5 can't share a process. For a Hailo-8 and a Hailo-10H in one computer, run two servers on different ports, each with its own Python environment and models folder.
+
+## When the NPU isn't available [#fallback]
+
+Keystone switches that model to the CPU, tries the NPU again after 5 minutes, and waits longer after each failure, up to an hour. The `inference` section of `/api/status` shows which provider runs each model and why it fell back. Keep enough RAM free for the CPU model.

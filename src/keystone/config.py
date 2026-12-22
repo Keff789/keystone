@@ -191,6 +191,8 @@ class AccelerationConfig:
 
     provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
+    npu_models: dict[str, str] = field(default_factory=dict)  # Inference label -> .hef/.dxnn file or URL
+    npu_token: str = field(default="", repr=False)  # Bearer token for http:// entries in npu_models
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
@@ -1132,6 +1134,7 @@ class Config:
 
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
+        from .npu_runtime import npu_provider
         from .ort_runtime import (
             COREML_COMPUTE_UNITS,
             COREML_MODEL_FORMATS,
@@ -1150,6 +1153,15 @@ class Config:
         ):
             raise ValueError("acceleration.cpu_models must be a list of model labels")
         acc.cpu_models = [label.strip() for label in acc.cpu_models]
+        if acc.npu_models is None:
+            acc.npu_models = {}
+        if not isinstance(acc.npu_models, dict) or any(
+            not isinstance(item, str) or not item.strip() for pair in acc.npu_models.items() for item in pair
+        ):
+            raise ValueError("acceleration.npu_models must map model labels to compiled model files")
+        acc.npu_models = {label.strip(): path.strip() for label, path in acc.npu_models.items()}
+        for path in acc.npu_models.values():
+            npu_provider(path)
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         backend = str(acc.openvino_onnx_backend or "auto").strip().lower()
@@ -1653,6 +1665,7 @@ def load_config(
         ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
+        ("ACCEL_NPU_TOKEN", cfg.acceleration, "npu_token", str),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
         ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
