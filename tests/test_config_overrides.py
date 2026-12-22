@@ -213,6 +213,24 @@ def test_reporting_allows_an_environment_override_to_repair_invalid_yaml(tmp_pat
     ]
 
 
+def test_dashboard_origin_errors_and_overrides_hide_invalid_urls(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "web:\n  external_origins:\n    - https://dashboard.example\n"
+        "    - https://user:hidden-old@proxy.example\n"
+    )
+    with pytest.raises(ValueError, match=r"web\.external_origins\[1\]") as error:
+        load_config(path, use_env=False)
+    assert "hidden-old" not in str(error.value)
+
+    monkeypatch.setenv("KEYSTONE_WEB_EXTERNAL_ORIGINS", "https://proxy.example")
+    messages = []
+    assert load_config(path, env_messages=messages).web.external_origins == ["https://proxy.example"]
+    assert messages == [
+        (logging.INFO, "web.external_origins=['https://proxy.example'] from KEYSTONE_WEB_EXTERNAL_ORIGINS (config.yaml: ***)")
+    ]
+
+
 def test_reporting_names_nested_sections_set_from_the_environment(tmp_path, monkeypatch):
     path = tmp_path / "config.yaml"
     path.write_text("search:\n  translation:\n    backend: dictionary\n")

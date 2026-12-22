@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 
+from . import ort_runtime
 from .aiport_audio import WINDOW_SAMPLES, SileroVadDetector, SileroVadStreamState
 from .config import AccelerationConfig, SttConfig
 from .ort_runtime import GPU_WATCHDOG, OPENVINO_EP, forces_cpu, guard_session, probe_openvino_status
@@ -105,7 +107,14 @@ class OpenVinoWhisperTranscriber:
         generation.max_length = 448
         pipeline = openvino_genai.WhisperPipeline(self.model_dir, _DEVICE)
         self._generation = generation
-        self._session = guard_session(SimpleNamespace(run=pipeline.generate), label=self.label, provider=_PROVIDER)
+        hang_options = {}
+        if self.config.timeout_seconds > 60:
+            hang_options["hang_timeout_s"] = max(
+                ort_runtime._GPU_RUN_HANG_TIMEOUT_S, float(self.config.timeout_seconds) + 60.0,
+            )
+        self._session = guard_session(
+            SimpleNamespace(run=pipeline.generate), label=self.label, provider=_PROVIDER, **hang_options,
+        )
         self.last_error = None
         self.load_seconds = round(time.monotonic() - started, 2)
         LOG.info("Native OpenVINO STT ready (%s, device=%s, VAD=Silero CPU, %.2fs)",
@@ -161,7 +170,9 @@ class OpenVinoWhisperTranscriber:
                     output.append(SttSegment(begin, finish, cue.text.strip()))
         return output, not regions
 
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         audio = np.asarray(audio, dtype=np.float32)[:int(self.config.max_audio_seconds * SAMPLE_RATE)]
         if not audio.size:
             return []

@@ -184,22 +184,29 @@ class MotionDiffDetector:
             background = np.median(np.stack(lumas), axis=0)
         else:
             return [[] for _ in frames]
-        rows, cols = self.grid
-        min_cells = max(2, round(self.config.min_area * rows * cols))
-        threshold = float(self.config.diff_threshold)
-        per_frame: list[list[BoundingBox]] = []
-        for luma in lumas:
-            gain = exposure_gain(background, luma)
-            predicted = gain * background
-            delta = np.abs(luma - predicted - float(np.median(luma - predicted)))
-            boxes = []
-            for x1, y1, x2, y2, cells in _components(_clean(delta > threshold)):
-                if cells < min_cells:
-                    continue
-                strength = float(delta[y1:y2, x1:x2].mean()) / (2 * threshold)
-                confidence = min(1.0, strength)
-                if confidence < self.config.min_confidence:
-                    continue
-                boxes.append(BoundingBox(MOTION_LABEL, x1 / cols, y1 / rows, x2 / cols, y2 / rows, confidence))
-            per_frame.append(boxes)
+        per_frame = [
+            foreground_boxes(foreground_delta(luma, background), self.config) for luma in lumas
+        ]
         return link_tracks(per_frame)
+
+
+def foreground_delta(luma: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Per-pixel luma change of ``luma`` against ``background``, exposure-compensated."""
+    predicted = exposure_gain(background, luma) * background
+    return np.abs(luma - predicted - float(np.median(luma - predicted)))
+
+
+def foreground_boxes(delta: np.ndarray, config: DetectorConfig) -> list[BoundingBox]:
+    """Unlinked ``motion`` boxes for each connected region of ``delta`` above the threshold."""
+    rows, cols = delta.shape
+    min_cells = max(2, round(config.min_area * rows * cols))
+    threshold = float(config.diff_threshold)
+    boxes = []
+    for x1, y1, x2, y2, cells in _components(_clean(delta > threshold)):
+        if cells < min_cells:
+            continue
+        confidence = min(1.0, float(delta[y1:y2, x1:x2].mean()) / (2 * threshold))
+        if confidence < config.min_confidence:
+            continue
+        boxes.append(BoundingBox(MOTION_LABEL, x1 / cols, y1 / rows, x2 / cols, y2 / rows, confidence))
+    return boxes

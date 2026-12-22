@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -21,6 +22,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -283,6 +285,8 @@ def outputs_are_finite(outputs: list[Any]) -> bool:
 #: Consecutive failed runs after which a model is reported as failing.
 FAILING_AFTER = 3
 _MAX_ERROR_CHARS = 2000
+_DEFAULT_HANG_TIMEOUT = object()
+_SESSION_HANG_TIMEOUT = object()
 
 _REGISTRY: dict[str, weakref.WeakSet[GuardedSession]] = {}
 _REGISTRY_LOCK = threading.Lock()
@@ -324,9 +328,13 @@ class GuardedSession:
         fallback_reason: str | None = None,
         openvino_require_finite: bool = False,
         accelerated_factory: Callable[[], Any] | None = None,
+        hang_timeout_s: float | None | object = _DEFAULT_HANG_TIMEOUT,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self._openvino_require_finite = openvino_require_finite
+        self._hang_timeout_s = hang_timeout_s
+        self._hung_runs: set[_InFlightGpuRun] = set()
+        self._cpu_init_lock = threading.Lock()
         # Rebuilds the accelerated session after an inference fallback (CUDA and
         # MIGraphX only). It raises unless the new session activates ``provider``.
         self._gpu_provider = provider
@@ -352,7 +360,13 @@ class GuardedSession:
         with _REGISTRY_LOCK:
             _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
 
-    def run(self, *args: Any, check_openvino_outputs: bool = True, **kwargs: Any) -> Any:
+    def run(
+        self,
+        *args: Any,
+        check_openvino_outputs: bool = True,
+        hang_timeout_s: float | None | object = _SESSION_HANG_TIMEOUT,
+        **kwargs: Any,
+    ) -> Any:
         if self._gpu_factory is not None:
             self._maybe_return_to_gpu()
         # Snapshot the provider with the backend so a concurrent fallback does
@@ -360,15 +374,17 @@ class GuardedSession:
         with self._lock:
             session, cpu_fallback = self._backend
             provider = self.provider
+        timeout = self._hang_timeout_s if hang_timeout_s is _SESSION_HANG_TIMEOUT else hang_timeout_s
+        hung = [False]
         try:
             if cpu_fallback is not None and not self._openvino_require_finite:
                 try:
-                    out = self._run_with_fallback(session, *args, **kwargs)
+                    out = self._run_with_fallback(session, provider, timeout, hung, *args, **kwargs)
                 finally:
                     provider = self.provider
             else:
                 try:
-                    out = session.run(*args, **kwargs)
+                    out = self._run_backend(session, provider, timeout, hung, *args, **kwargs)
                 finally:
                     # ORT can replace OpenVINO with its own CPU session during run().
                     if provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
@@ -388,23 +404,74 @@ class GuardedSession:
             error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
             with self._lock:
                 self.runs += 1
-                self.failures += 1
-                self.consecutive_failures += 1
+                if not hung[0]:
+                    self.failures += 1
+                    self.consecutive_failures += 1
                 self.last_error = error
                 self.last_error_at = _now_ms()
             GPU_WATCHDOG.report(self.label, provider, error)
             raise
         with self._lock:
             self.runs += 1
-            self.consecutive_failures = 0
+            if not self._hung_runs:
+                self.consecutive_failures = 0
             self.last_success_at = _now_ms()
         if provider_uses_gpu(provider):
             GPU_WATCHDOG.report_success()
         return out
 
-    def _run_with_fallback(self, session: Any, *args: Any, **kwargs: Any) -> Any:
+    def _run_backend(
+        self,
+        session: Any,
+        provider: str,
+        hang_timeout_s: float | None | object,
+        hung: list[bool],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        timeout = _GPU_RUN_HANG_TIMEOUT_S if hang_timeout_s is _DEFAULT_HANG_TIMEOUT else hang_timeout_s
+        if not provider_uses_gpu(provider) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
+            return session.run(*args, **kwargs)
+        watchdog = GPU_WATCHDOG
+        run = watchdog._start_run(self, session, provider, timeout)
         try:
-            outputs = session.run(*args, **kwargs)
+            return session.run(*args, **kwargs)
+        finally:
+            if run is not None:
+                watchdog._finish_run(run)
+                with self._lock:
+                    run.finished = True
+                    was_hung = run.hang_recorded
+                    self._hung_runs.discard(run)
+                if was_hung:
+                    hung[0] = True
+                    LOG.warning("%s on %s returned after being reported stuck", self.label, provider)
+
+    def _record_hang(self, run: _InFlightGpuRun, error: str) -> bool:
+        with self._lock:
+            if run.finished:
+                return False
+            run.hang_recorded = True
+            self._hung_runs.add(run)
+            self.failures += 1
+            self.consecutive_failures += 1
+            self.last_error = error
+            self.last_error_at = _now_ms()
+            return True
+
+    def _run_with_fallback(
+        self,
+        session: Any,
+        provider: str,
+        hang_timeout_s: float | None | object,
+        hung: list[bool],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            outputs = self._run_backend(session, provider, hang_timeout_s, hung, *args, **kwargs)
             if not outputs_are_finite(outputs):
                 raise ValueError("non-finite inference output")
             return outputs
@@ -412,30 +479,34 @@ class GuardedSession:
             return self._switch_to_cpu(session, str(exc)).run(*args, **kwargs)
 
     def _switch_to_cpu(self, failed_session: Any, reason: str) -> Any:
-        with self._lock:
-            session, cpu_fallback = self._backend
-            if session is failed_session and cpu_fallback is not None:
-                LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, reason)
-                if self._cpu_session is None:
-                    self._cpu_session = cpu_fallback()
-                session = self._cpu_session
-                self._backend = (session, None)
-                self.provider = CPU_EP
-                self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
-                if self._gpu_factory is not None:
-                    now = _monotonic()
-                    recovered = self._recovered_at
-                    if recovered is not None and now - recovered < _GPU_RETRY_MAX_S:
-                        self._retry_delay = min(self._retry_delay * 2, _GPU_RETRY_MAX_S)
-                    else:
-                        self._retry_delay = _GPU_RETRY_INITIAL_S
-                    self._retry_at = now + self._retry_delay
-                    LOG.info("%s retries %s in %d s", self.label, self._gpu_provider,
-                             self._retry_delay)
-            elif self._cpu_session is not None:
-                # Another run already switched, and may since have returned to the GPU.
-                session = self._cpu_session
-            return session
+        with self._cpu_init_lock:
+            with self._lock:
+                session, cpu_fallback = self._backend
+                if session is not failed_session or cpu_fallback is None:
+                    return self._cpu_session if self._cpu_session is not None else session
+                provider = self.provider
+                cpu_session = self._cpu_session
+            LOG.warning("%s failed on %s: %s; switching to CPU", self.label, provider, reason)
+            if cpu_session is None:
+                cpu_session = cpu_fallback()
+            with self._lock:
+                self._cpu_session = cpu_session
+                session, cpu_fallback = self._backend
+                if session is failed_session and cpu_fallback is not None:
+                    self._backend = (cpu_session, None)
+                    self.provider = CPU_EP
+                    self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
+                    if self._gpu_factory is not None:
+                        now = _monotonic()
+                        recovered = self._recovered_at
+                        if recovered is not None and now - recovered < _GPU_RETRY_MAX_S:
+                            self._retry_delay = min(self._retry_delay * 2, _GPU_RETRY_MAX_S)
+                        else:
+                            self._retry_delay = _GPU_RETRY_INITIAL_S
+                        self._retry_at = now + self._retry_delay
+                        LOG.info("%s retries %s in %d s", self.label, self._gpu_provider,
+                                 self._retry_delay)
+                return self._cpu_session
 
     def _maybe_return_to_gpu(self) -> None:
         """Past the cooldown, rebuild the accelerated session in the background.
@@ -510,7 +581,7 @@ class GuardedSession:
 
     @property
     def failing(self) -> bool:
-        return self.consecutive_failures >= FAILING_AFTER
+        return bool(self._hung_runs) or self.consecutive_failures >= FAILING_AFTER
 
     @property
     def wrapped(self) -> Any:
@@ -521,11 +592,13 @@ class GuardedSession:
         return getattr(self.wrapped, name)
 
 
-def guard_session(session: Any, *, label: str, provider: str = "") -> GuardedSession:
+def guard_session(
+    session: Any, *, label: str, provider: str = "", hang_timeout_s: float | None | object = _DEFAULT_HANG_TIMEOUT,
+) -> GuardedSession:
     """Wrap ``session`` (idempotent) so its runs count toward ``inference_health()``."""
     if isinstance(session, GuardedSession):
         return session
-    return GuardedSession(session, label=label, provider=provider)
+    return GuardedSession(session, label=label, provider=provider, hang_timeout_s=hang_timeout_s)
 
 
 def inference_health() -> dict[str, dict[str, Any]]:
@@ -569,6 +642,7 @@ GPU_LOSS_EXIT_CODE = 75
 #: Device-lost errors from GPU sessions within ``_LOSS_WINDOW_S`` that confirm the loss.
 _LOSS_THRESHOLD = 3
 _LOSS_WINDOW_S = 120.0
+_GPU_RUN_HANG_TIMEOUT_S = 120.0
 _STATE_FILE = "gpu-device-loss.json"
 
 # What OpenVINO's GPU plugin reports once the kernel has reset the engine and banned the
@@ -618,6 +692,18 @@ def exit_for_restart(code: int = GPU_LOSS_EXIT_CODE) -> None:
     os._exit(code)
 
 
+@dataclass(eq=False)
+class _InFlightGpuRun:
+    session: GuardedSession
+    backend: Any
+    provider: str
+    deadline: float
+    timeout_s: float
+    reported: bool = False
+    finished: bool = False
+    hang_recorded: bool = False
+
+
 class GpuWatchdog:
     """Turns a lost GPU context into a supervised restart, with a restart-loop guard.
 
@@ -628,9 +714,21 @@ class GpuWatchdog:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._in_flight_cond = threading.Condition(self._lock)
+        self._in_flight: dict[int, _InFlightGpuRun] = {}
+        self._next_wake: float | None = None
+        self._monitor_thread: threading.Thread | None = None
         self.reset()
 
     def reset(self) -> None:
+        with self._in_flight_cond:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        self._generation = object()
+        self._in_flight.clear()
+        self._next_wake = None
+        self._in_flight_cond.notify()
         self.enabled = False
         self.state_path: Path | None = None
         self.max_restarts = 3
@@ -657,7 +755,7 @@ class GpuWatchdog:
         """Load restart history; suspend the GPU if it was lost too often recently."""
         with self._lock:
             handler = self.handler
-            self.reset()
+            self._reset_locked()
             self.handler = handler
             self.enabled = bool(enabled)
             self.max_restarts = max(1, int(max_restarts))
@@ -685,14 +783,74 @@ class GpuWatchdog:
             # Also disarm: an in-flight inference failing during teardown must not
             # exit with the restart code and re-record the history just cleared.
             self.stopping = True
+            self._in_flight.clear()
+            self._next_wake = None
+            self._in_flight_cond.notify()
             self.restart_history = []
-            path = self.state_path
-        if path is None:
-            return
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            LOG.warning("Could not clear GPU restart history %s: %s", path, exc)
+            if self.state_path is not None:
+                try:
+                    self.state_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    LOG.warning("Could not clear GPU restart history %s: %s", self.state_path, exc)
+
+    def _start_run(
+        self, session: GuardedSession, backend: Any, provider: str, timeout_s: float,
+    ) -> _InFlightGpuRun | None:
+        run = _InFlightGpuRun(session, backend, provider, _monotonic() + timeout_s, timeout_s)
+        with self._in_flight_cond:
+            if self.stopping:
+                return None
+            if self._monitor_thread is None:
+                monitor = threading.Thread(
+                    target=self._monitor_runs, name="keystone-gpu-watchdog", daemon=True,
+                )
+                monitor.start()
+                self._monitor_thread = monitor
+            self._in_flight[id(run)] = run
+            if self._next_wake is None or run.deadline < self._next_wake:
+                self._in_flight_cond.notify()
+        return run
+
+    def _finish_run(self, run: _InFlightGpuRun) -> None:
+        with self._in_flight_cond:
+            self._in_flight.pop(id(run), None)
+
+    def _monitor_runs(self) -> None:
+        while True:
+            run: _InFlightGpuRun | None = None
+            with self._in_flight_cond:
+                run = min(
+                    (entry for entry in self._in_flight.values() if not entry.reported),
+                    key=attrgetter("deadline"), default=None,
+                )
+                if run is None:
+                    self._next_wake = None
+                    self._in_flight_cond.wait()
+                    continue
+                remaining = run.deadline - _monotonic()
+                if remaining > 0:
+                    self._next_wake = run.deadline
+                    run = None  # Don't pin the session while sleeping.
+                    self._in_flight_cond.wait(min(remaining, threading.TIMEOUT_MAX))
+                    self._next_wake = None
+                    continue
+                self._next_wake = None
+                run.reported = True
+                generation = self._generation
+            try:
+                dropped_openvino = run.provider.startswith(OPENVINO_EP) and _session_dropped_openvino(run.backend)
+            except Exception:
+                dropped_openvino = False
+            if dropped_openvino:
+                continue
+            with self._lock:
+                if self.stopping or generation is not self._generation:
+                    continue
+            error = f"Inference on {run.provider} did not return after {run.timeout_s:g} s (GPU driver hang)"
+            if not run.session._record_hang(run, error):
+                continue
+            LOG.error("%s: %s", run.session.label, error)
+            self.report_hang(run.session.label, run.provider, error, generation=generation)
 
     def _read_history(self) -> list[int]:
         if self.state_path is None:
@@ -744,26 +902,28 @@ class GpuWatchdog:
             "Every GPU model in this process will keep failing until it restarts.",
         )
 
-    def report_hang(self, label: str, provider: str, error: str) -> None:
+    def report_hang(self, label: str, provider: str, error: str, *, generation: object | None = None) -> None:
         """A GPU run never returned (stuck in the driver): only a new process frees its thread."""
         if self.stopping or not provider_uses_gpu(provider):
             return
-        self._trigger(label, error, f"GPU run stuck in {label}: {error[:300]}")
+        self._trigger(label, error, f"GPU run stuck in {label}: {error[:300]}", generation=generation)
 
-    def _trigger(self, label: str, error: str, headline: str) -> None:
+    def _trigger(self, label: str, error: str, headline: str, *, generation: object | None = None) -> None:
         with self._lock:
-            if self.triggered:
+            if self.triggered or self.stopping or (generation is not None and generation is not self._generation):
                 return
             self.triggered = True
             self.loss_detected_at = _now_ms()
             self.loss_label = label
             self.loss_error = error[:_MAX_ERROR_CHARS]
-            handler = self.handler if self.enabled else None
+            enabled = self.enabled
+            handler = self.handler if enabled else None
+            if enabled:
+                self._record_restart()
         LOG.critical("%s", headline)
-        if not self.enabled:
+        if not enabled:
             LOG.critical("acceleration.restart_on_gpu_loss is off; staying up with the GPU unusable.")
             return
-        self._record_restart()
         if handler is None:
             LOG.critical("No restart handler installed (not running as the daemon); not exiting.")
             return

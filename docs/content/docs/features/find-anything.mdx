@@ -104,6 +104,8 @@ Track progress on the dashboard's **Find Anything** card (the **Retroactive back
 
 On a UNVR G2 running Protect 7.3.74 or later, Protect can split event indexing between Keystone and its Built-in AI Controller while routing Find Anything text queries to Keystone. Use the LAION-2B profile to match the embedding space observed on the Built-in AI Controller. This profile is also an option for setups that mix Keystone with a physical Ubiquiti AI Key. See the [compatibility measurements in issue #246](https://github.com/seeARMS/keystone/issues/246).
 
+Events handled by the Built-in AI Controller get no automatic description because Keystone never receives their `recognizeKeyFrames` jobs. Protect still sends on-demand **AI Summary** requests to Keystone. See [Event descriptions with a Built-in AI Controller](/docs/features/event-descriptions/#built-in-ai-controller).
+
 Set this in `config.yaml` and restart Keystone:
 
 ```yaml title="config.yaml"

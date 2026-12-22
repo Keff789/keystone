@@ -32,6 +32,10 @@ UniFi Protect 7.4 merged **Object Indexing**, **AI Summary**, and **Speech to Te
 
 See [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding) and [Event descriptions](/docs/features/event-descriptions/).
 
+### Only some events get descriptions on a UNVR G2 / G2 Pro [#built-in-ai-controller-descriptions]
+
+If an event has no `Admitted` line for `recognizeKeyFrames` in Keystone's log and opening it in Protect still lets you generate an **AI Summary**, Protect may have routed it to the Built-in AI Controller, which indexes the event without generating an automatic description. See [Event descriptions with a Built-in AI Controller](/docs/features/event-descriptions/#built-in-ai-controller) and [Find Anything with a Built-in AI Controller](/docs/features/find-anything/#built-in-ai-controller).
+
 ## On-demand AI Summary times out [#ai-summary-timeout]
 
 Protect enforces a hard **15-second** timeout on manual **AI Summary** requests (including queue time, frame extraction, model inference, and callback), compared to 120 seconds for automatic captions.
@@ -95,6 +99,7 @@ If `keystone doctor` warns about `aiport.firmware_version`, restore the default 
 - **License plates on Protect 7.4:** If the dashboard's **License plates** card shows **Off in Protect** even though **Legacy Camera Enhancement → License Plate Recognition** is enabled, switch at least one G4/G5 camera from **On Detect Only** to **All Motion**. See [License plates](/docs/features/license-plates/).
 - **Face Recognition card stuck on "Off" in Protect:** Toggle **Legacy Camera Enhancement → Face Recognition** off in Protect, apply, then turn it back on and apply again. No re-adoption needed.
 - **Packages stay at 0:** The AI Key cannot add Package detection to cameras that don't have it natively. Only paired AI Port cameras (or UniFi cameras with native Package detection) emit package events.
+- **AI Port paired cameras show `enabledTypes: []` and 0 smart events (Protect 7.4.114+):** If `/api/status` reports `enabledTypes: []` and Keystone logs a warning that Protect disabled all smart detection types while zones still list object types, either smart detections are turned off for that camera in Protect or Protect's Smart Detection agreement has not been accepted. Check the camera's smart detection settings in Protect first, or inspect `agreements.smartDetectAgreement.status` in `/proxy/protect/api/bootstrap`. If it is `null`, sign in to UniFi OS as the **Console Owner**, temporarily enable **Remote Access**, make sure the console can reach `pactsafe.io` and `vault.pactsafe.io` (allowlist them if you use DNS ad-blocking), then open **Protect → Settings → Intelligence → Legal Permissions**, enable **Smart Detection** (if it is already checked, turn it off and back on), and click **Apply Changes**. Once accepted, you can turn Remote Access back off.
 - **4K+ panoramic third-party camera won't pair with AI Port:** Protect refuses any camera whose main stream exceeds **3840 × 2160** on either axis (including `4096 × 1840` panoramic streams). Lower the camera's main stream resolution to pair it.
 
 ## GPU resets, fallback to CPU, or AI Port lag [#gpu-and-performance]

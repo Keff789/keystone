@@ -489,6 +489,7 @@ class _QueuedJob:
     deadline: float = field(compare=False)
     timings: dict[str, float] = field(default_factory=dict, compare=False)
     caption_skipped: bool = field(default=False, compare=False)
+    camera_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
     frame_write: asyncio.Task[None] | None = field(default=None, compare=False)
 
@@ -1264,6 +1265,20 @@ def event_detection_types(body: dict[str, Any]) -> set[str]:
     return {_DETECTION_ALIASES.get(k, k) for k in kinds} & _SNAPSHOT_TYPES
 
 
+def _disallowed_camera(
+    allows_camera: Callable[[str | None], bool],
+    *candidates: Any,
+) -> tuple[bool, str]:
+    """Return ``(False, primary)`` when allowed, or ``(True, bad_camera)`` when excluded."""
+    seen = [s for value in candidates if (s := str(value or "").strip())]
+    if not seen:
+        return (not allows_camera(""), "")
+    for candidate in seen:
+        if not allows_camera(candidate):
+            return (True, candidate)
+    return (False, seen[0])
+
+
 def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
     cam = (
@@ -1673,12 +1688,14 @@ class WorkerService:
         self._op_counts: Counter[str] = Counter()  # queued + active jobs per operation
         self.enhance_completed = 0
         self.enhance_failed = 0
+        self._enhance_skipped: Counter[str] = Counter({"camera": 0})
         self._queued_by_category: dict[str, int] = {"ram": 0, "stt": 0}
         self._active_by_category: dict[str, int] = {"ram": 0, "stt": 0}
         self.stt_completed = 0
         self.stt_failed = 0
         self.stt_segments = 0
         self.stt_empty = 0
+        self._stt_skipped: Counter[str] = Counter({"camera": 0})
         self.lpr_events = 0
         self.lpr_plates = 0
         self.lpr_uploads = 0
@@ -3114,6 +3131,7 @@ class WorkerService:
             "enhance": self._op_counts.get("enhanceImage", 0),
             "enhanceCompleted": self.enhance_completed,
             "enhanceFailed": self.enhance_failed,
+            "enhanceSkipped": dict(self._enhance_skipped),
             "stt": stt_queued + stt_active,
             "sttQueued": stt_queued,
             "sttActive": stt_active,
@@ -3121,6 +3139,7 @@ class WorkerService:
             "sttFailed": self.stt_failed,
             "sttSegments": self.stt_segments,
             "sttEmpty": self.stt_empty,
+            "sttSkipped": dict(self._stt_skipped),
             "lprEvents": self.lpr_events,
             "lprPlates": self.lpr_plates,
             "lprUploads": self.lpr_uploads,
@@ -3239,7 +3258,7 @@ class WorkerService:
         elif cmd == "speechToText":
             if self.stt is None:
                 raise ValueError("Speech-to-text is disabled (stt.enabled=false)")
-            missing = [k for k in _STT_REQUIRED_FIELDS if not body.get(k)]
+            missing = [k for k in _STT_REQUIRED_FIELDS if not str(body.get(k) or "").strip()]
             if missing:
                 raise ValueError(f"speechToText missing required field(s): {', '.join(missing)}")
             res_url = self._resolve_controller_url(
@@ -3305,18 +3324,22 @@ class WorkerService:
             raise CommandError(22, "enhanceImage requires smartDetectObject")
         if not req_url:
             raise CommandError(22, "enhanceImage requires reqUrl")
-        camera = str(
-            body.get("camera")
-            or body.get("cameraId")
-            or query.get("camera")
-            or query.get("cameraId")
-            or ""
-        ).strip()
         try:
             res_url = self._resolve_controller_url(str(body.get("resUrl") or ENHANCE_RES_PATH))
             self._resolve_controller_url(req_url)
         except ValueError as exc:
             raise CommandError(22, str(exc)) from exc
+        disallowed, camera = _disallowed_camera(
+            self.config.enhance.allows_camera,
+            body.get("camera"),
+            body.get("cameraId"),
+            query.get("camera"),
+            query.get("cameraId"),
+        )
+        if disallowed:
+            self._record_enhance_camera_skip(obj_id, camera)
+            # Protect's enhancement callback requires a JPEG, so decline before queueing.
+            raise CommandError(95, "Face enhancement is disabled for this camera in Keystone", log_level=logging.DEBUG)
         if LOG.isEnabledFor(logging.DEBUG):
             LOG.debug(
                 "enhanceImage payload keys=%s camera=%r object=%r req=%s res=%s",
@@ -3416,9 +3439,10 @@ class WorkerService:
                     continue
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
-                self.completed += 1
-                if not job.caption_skipped:
-                    self._record_job_success(job.operation)
+                if not job.camera_skipped:
+                    self.completed += 1
+                    if not job.caption_skipped:
+                        self._record_job_success(job.operation)
                 ok = True
             except asyncio.CancelledError:
                 raise
@@ -3893,30 +3917,41 @@ class WorkerService:
         assert last_err is not None
         raise last_err
 
+    def _record_enhance_camera_skip(self, obj_id: str, camera_id: str) -> None:
+        self._enhance_skipped["camera"] += 1
+        LOG.info("Skipping enhanceImage object=%s cam=%s reason=camera", obj_id, camera_id or "?")
+
     async def _run_enhance_image(self, job: _QueuedJob) -> None:
         if self.enhancer is None:
             raise RuntimeError("Face enhancement is disabled")
         body = job.payload
+        obj_id = str(body["smartDetectObject"])
+        req_query = dict(parse_qsl(urlsplit(str(body.get("reqUrl") or "")).query))
+        disallowed, cam_id = _disallowed_camera(
+            self.config.enhance.allows_camera,
+            body.get("camera"),
+            body.get("cameraId"),
+            req_query.get("camera"),
+            req_query.get("cameraId"),
+        )
+        if disallowed:
+            job.camera_skipped = True
+            self._record_enhance_camera_skip(obj_id, cam_id)
+            return
         started = time.monotonic()
         try:
             src = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
-            jpeg = await self.enhancer.enhance(src)
-            await self._post_enhanced_callback(
-                job.res_url,
-                camera=str(body.get("camera") or ""),
-                obj_id=str(body["smartDetectObject"]),
-                jpeg=jpeg,
-            )
+            jpeg = await self.enhancer.enhance(src, camera_id=cam_id)
+            await self._post_enhanced_callback(job.res_url, camera=cam_id, obj_id=obj_id, jpeg=jpeg)
         except Exception:
             self.enhance_failed += 1
             raise
         self.enhance_completed += 1
         elapsed_ms = round((time.monotonic() - started) * 1000)
-        cam_id = str(body.get("camera") or "")
         LOG.info(
             "Enhanced face (camera=%s object=%s image=%s backend=%s %d->%d bytes) in %.2fs",
             cam_id or "?",
-            body["smartDetectObject"],
+            obj_id,
             body.get("imageId") or "?",
             self.enhancer.last_backend,
             len(src),
@@ -3928,7 +3963,7 @@ class WorkerService:
                 "kind": "enhance",
                 "cameraId": cam_id,
                 "cameraName": self._camera_label(cam_id) if cam_id else "",
-                "smartDetectObject": str(body["smartDetectObject"]),
+                "smartDetectObject": obj_id,
                 "backend": self.enhancer.last_backend,
                 "description": f"Enhanced face crop via {self.enhancer.last_backend}",
                 "elapsedMs": elapsed_ms,
@@ -3993,14 +4028,27 @@ class WorkerService:
     async def _run_speech_to_text(self, job: _QueuedJob) -> None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
 
-        Always answers Protect (with ``stt: []`` when the clip has no audio track, no speech, or
-        transcription fails) so the event's AI task completes instead of waiting for a timeout.
+        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a
+        transcription failure so Protect can finish the event's AI task.
         """
         started = time.monotonic()
         body = job.payload
-        camera_id = str(body["camera"])
-        event_id = str(body["event"])
+        camera_id = str(body["camera"]).strip()
+        event_id = str(body["event"]).strip()
         assert self.stt is not None
+        req_query = dict(parse_qsl(urlsplit(str(body["reqUrl"])).query))
+        disallowed, bad_camera = _disallowed_camera(
+            self.config.stt.allows_camera,
+            camera_id,
+            req_query.get("camera"),
+            req_query.get("cameraId"),
+        )
+        if disallowed:
+            job.camera_skipped = True
+            self._stt_skipped["camera"] += 1
+            LOG.info("Skipping speechToText event=%s cam=%s reason=camera", event_id, bad_camera or "?")
+            await self._post_json_callback(job.res_url, build_stt_payload(camera_id, event_id, []))
+            return
 
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
         # legacy format=ubv is rewritten).
@@ -4020,7 +4068,7 @@ class WorkerService:
             audio_seconds = audio.size / 16_000
             if audio.size:
                 raw = await asyncio.wait_for(
-                    self.stt.transcribe(audio), timeout=self.config.stt.timeout_seconds
+                    self.stt.transcribe(audio, camera_id=camera_id), timeout=self.config.stt.timeout_seconds
                 )
                 query = dict(parse_qsl(urlsplit(media_url).query))
                 segments = event_stt_segments(

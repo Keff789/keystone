@@ -303,6 +303,7 @@ enhance:
   # Native Protect "Face Image Enhancement" (supportFaceEnhancement / enhanceImage). Protect sends
   # face crops; Keystone restores them and posts the JPEG back to Protect's enhancedImages table.
   enabled: false
+  allowed_cameras: []               # Restrict enhancement by Protect camera ID, e.g. [cam_front_door]
   backend: gfpgan                   # gfpgan (GFPGAN v1.4 ONNX, Apache-2.0, ~340 MB download, ~1 s/face
                                     # on 2 CPU threads) | pillow (zero-download Lanczos + sharpen; 2 GiB hosts)
   # model_dir: /state/models/gfpgan # Defaults to <state_dir>/models/gfpgan
@@ -318,6 +319,7 @@ enhance:
 # onnxruntime/numpy/tokenizers deps; weights are pinned + SHA-256 verified on first use.
 stt:
   enabled: false
+  allowed_cameras: []               # Restrict transcription by Protect camera ID, e.g. [cam_driveway]
   backend: onnx                     # onnx (local Whisper) | openai (POST /v1/audio/transcriptions)
   model: whisper-base               # onnx: whisper-tiny | whisper-base | whisper-small
   quantization: int8                # onnx: int8 (base ~77 MB, ~0.3 GiB RAM) | fp32

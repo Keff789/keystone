@@ -29,7 +29,7 @@ Hardware acceleration for ONNX Runtime inference and AI Port FFmpeg decode. Inst
 | `ffmpeg_transcode` | `auto` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE` | AI Port H.265 relay encoder: `auto`, `none` or `vaapi`. See [VA-API transcoding](/docs/hardware/intel/#va-api-transcoding). |
 | `ffmpeg_transcode_rc_mode` | `bitrate` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE` | `bitrate` (8 Mbps target, 12 Mbps maximum) or `cqp` (constant QP from the first attempt). With `bitrate`, the relay retries with CQP automatically when FFmpeg reports that the driver's supported modes don't fit and lists CQP. See [Rate control](/docs/hardware/intel/#rate-control). |
 | `ffmpeg_transcode_qp` | `26` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP` | Integer from `1` to `51`, used with `cqp` and by the automatic CQP retry. Lower values keep more detail and make larger recordings. |
-| `restart_on_gpu_loss` | `true` | — | If the GPU context is lost (for example an Intel xe engine reset), every GPU model keeps failing until Keystone restarts. The same applies when a built-in OpenVINO caption stays stuck in the GPU driver after its time limit. With this on, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy brings it back with a fresh GPU context. Set `false` if running without a process supervisor. |
+| `restart_on_gpu_loss` | `true` | — | Recover when the GPU context is lost or any OpenVINO GPU model gets stuck in the driver. Hang detection uses a 2-minute limit per inference call by default. Built-in captions use that 2-minute limit during warm-up and get 2 minutes after their caption time limit for live captions. Native OpenVINO speech recognition with `stt.timeout_seconds` above 60 gets its configured limit plus 1 minute. With recovery on, Keystone exits with code `75` so systemd `Restart=on-failure` or Docker restarts it with a fresh GPU context. Set `false` if running without a process supervisor. |
 | `gpu_loss_max_restarts` | `3` | — | After this many GPU-loss restarts within `gpu_loss_window_minutes`, start on the CPU instead (no restart loop). At least `1`. |
 | `gpu_loss_window_minutes` | `30` | — | Window for `gpu_loss_max_restarts`. At least `1`. |
 
@@ -133,6 +133,7 @@ Native Protect **Face Image Enhancement** (`supportFaceEnhancement` / `enhanceIm
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_ENHANCE_ENABLED` | Answer Protect's **Enhance** button on face crops |
+| `allowed_cameras` | `[]` | `KEYSTONE_ENHANCE_ALLOWED_CAMERAS` | Protect camera IDs eligible for face enhancement. Accepts a list or comma-separated string. Empty allows all cameras. |
 | `backend` | `gfpgan` | `KEYSTONE_ENHANCE_BACKEND` | `gfpgan` (GFPGAN v1.4 ONNX, Apache-2.0, ~340 MB download, ~1 s per face on 2 CPU threads) or `pillow` (zero-download Lanczos + sharpen, for 2 GiB hosts). Falls back to `pillow` if the model can't load. |
 | `model_dir` | `<state_dir>/models/gfpgan` | `KEYSTONE_ENHANCE_MODEL_DIR` | Model folder |
 | `auto_download` | `true` | `KEYSTONE_ENHANCE_AUTO_DOWNLOAD` | Pinned Hugging Face commit, SHA-256 verified before loading |
@@ -149,6 +150,7 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_STT_ENABLED` | Turn transcripts on. Off by default to avoid surprise model downloads and RAM use. |
+| `allowed_cameras` | `[]` | `KEYSTONE_STT_ALLOWED_CAMERAS` | Protect camera IDs eligible for transcription. Accepts a list or comma-separated string. Empty allows all cameras. |
 | `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`) |
 | `model` | `whisper-base` | `KEYSTONE_STT_MODEL` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small` (`whisper-base.en` and `whisper-small.en` are also accepted). `openai`: the server's model ID. |
 | `quantization` | `int8` | `KEYSTONE_STT_QUANTIZATION` | `onnx` only: `int8` (base ~77 MB, ~0.3 GiB RAM) or `fp32` (about 278 MiB for base); `fp16` and `q4` are also accepted |

@@ -28,7 +28,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 from aiohttp.typedefs import Handler
-from keystone_perception.media_ops import register_routes
+from keystone_perception.media_ops import origin_allowed, register_routes
 from keystone_perception.pipeline import PerceptionService
 from keystone_perception.server import MEDIA_TIMEOUT_S
 
@@ -255,9 +255,10 @@ def _animal_routes(app: web.Application, shadow: AnimalShadow) -> None:
                 # A non-simple request prevents cross-site form submission, including
                 # requests from another port on the same host. No CORS exceptions.
                 # TLS may end at a proxy. Never infer the public origin from forwarded headers.
-                expected = shadow.config.web.external_origin or f"{request.scheme}://{request.host}"
-                origin = request.headers.get("Origin")
-                if request.headers.get("X-Keystone-Review") != "1" or (origin is not None and origin != expected):
+                web_config = shadow.config.web
+                if request.headers.get("X-Keystone-Review") != "1" or not origin_allowed(
+                    request, web_config.external_origin, *web_config.external_origins
+                ):
                     raise web.HTTPForbidden()
                 if "animal" in request.match_info:
                     await asyncio.to_thread(shadow.upload, request.match_info["animal"], await request.read())
@@ -320,6 +321,7 @@ def create_status_app(
     allowed_clients: Iterable[str] = (),
     perception: PerceptionService | None = None,
     external_origin: str = "",
+    external_origins: Iterable[str] = (),
     vision_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> web.Application:
@@ -338,7 +340,8 @@ def create_status_app(
 
     register_routes(
         app, perception, authorize=event_clips.authorize if event_clips else None,
-        external_origin=external_origin, vision_slot=vision_slot, ffmpeg=ffmpeg,
+        external_origin=external_origin, external_origins=tuple(external_origins),
+        vision_slot=vision_slot, ffmpeg=ffmpeg,
     )
     if perception is not None:
         async def media_session(_app):

@@ -316,7 +316,12 @@ class AnimalShadow:
         return dict(rows=results, skipped=skipped, legacy=legacy)
 
     def upload(self, key: str, raw: bytes) -> None:
-        with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG")) as image:
+        try:
+            image = Image.open(io.BytesIO(raw), formats=("JPEG", "PNG"))
+        except Image.DecompressionBombError as exc:
+            # Pillow rejects absurd headers before the pixel check below; surface it as a 400.
+            raise ValueError("Image too large") from exc
+        with image:
             if image.width * image.height > 4_000_000:
                 raise ValueError("Image too large")
             rgb = image.convert("RGB")

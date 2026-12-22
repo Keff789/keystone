@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import socket
 import ssl
 from io import BytesIO
@@ -13,7 +14,9 @@ from typing import Any
 import aiohttp
 import numpy as np
 import pytest
+import yaml
 from aiohttp import web
+from keystone_perception.vlm import CameraNotAllowedError
 from PIL import Image, ImageDraw
 
 from keystone import enhancer as enh
@@ -154,6 +157,53 @@ def test_enhance_yaml_and_env_overrides(tmp_path, monkeypatch):
     assert cfg.enhance.idle_unload_seconds == 0
 
 
+def test_camera_allowlist_config_and_env_are_independent(tmp_path, monkeypatch):
+    path = tmp_path / "allowlists.yaml"
+    path.write_text(
+        "enhance:\n  allowed_cameras: [' CAM-A ', '', 'cam:a', 123]\n"
+        "stt:\n  allowed_cameras: ' CAM-B, cam:b, , CAM-C '\n"
+        "vision:\n  allowed_cameras: ['CAM-D']\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False)
+    assert cfg.enhance.allowed_cameras == ["CAM-A", "123"]
+    assert cfg.stt.allowed_cameras == ["CAM-B", "CAM-C"]
+    assert cfg.vision.allowed_cameras == ["CAM-D"]
+    for settings, camera in ((cfg.enhance, "Cam:A"), (cfg.stt, "Cam:B"), (cfg.vision, "Cam:D")):
+        assert settings.allows_camera(camera)
+        assert not any(settings.allows_camera(cam) for cam in (None, "", "  ", "-:-", "new-camera"))
+    assert cfg.enhance.allows_camera("123")
+    assert not cfg.enhance.allows_camera("cam:b")
+    assert not cfg.stt.allows_camera("cam:a")
+    assert not cfg.vision.allows_camera("cam:a")
+
+    monkeypatch.setenv("KEYSTONE_ENHANCE_ALLOWED_CAMERAS", " CAM-E , cam:e , ")
+    monkeypatch.setenv("KEYSTONE_STT_ALLOWED_CAMERAS", " CAM-F , cam:f , ")
+    cfg = load_config(path)
+    assert cfg.enhance.allowed_cameras == ["CAM-E"]
+    assert cfg.stt.allowed_cameras == ["CAM-F"]
+    assert cfg.vision.allowed_cameras == ["CAM-D"]
+
+
+@pytest.mark.parametrize("service", ["enhance", "stt"])
+@pytest.mark.parametrize("value", [[], None])
+def test_empty_camera_allowlists_accept_any_camera(tmp_path, service, value):
+    path = tmp_path / "allowlists.yaml"
+    path.write_text(yaml.safe_dump({service: {"allowed_cameras": value}}), encoding="utf-8")
+    settings = getattr(load_config(path, use_env=False), service)
+    assert settings.allowed_cameras == []
+    assert all(settings.allows_camera(cam) for cam in (None, "", "  ", "-:-", "new-camera"))
+
+
+@pytest.mark.parametrize("service", ["enhance", "stt"])
+@pytest.mark.parametrize("value", [[True], [1.25], [None], [{"id": "cam"}], False, 1.25, 123, {"id": "cam"}])
+def test_invalid_camera_allowlist_names_field(tmp_path, service, value):
+    path = tmp_path / "allowlists.yaml"
+    path.write_text(yaml.safe_dump({service: {"allowed_cameras": value}}), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"{service}\.allowed_cameras"):
+        load_config(path, use_env=False)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -292,6 +342,21 @@ def test_pillow_backend_produces_upscaled_jpeg(tmp_path):
     assert gray.mode == "RGB"
     rgba = _decode(e.enhance_sync(_face_jpeg(50, 70, mode="RGBA", fmt="PNG")))
     assert rgba.mode == "RGB" and rgba.size == (100, 140)
+
+
+@pytest.mark.parametrize("camera_id", [None, "cam-indoor"])
+async def test_enhance_camera_allowlist_precedes_decode(camera_id):
+    enhancer = FaceEnhancer(EnhanceConfig(backend="pillow", allowed_cameras=["CAM-OUTDOOR"]))
+    try:
+        with pytest.raises(CameraNotAllowedError, match="face enhancement"):
+            enhancer.enhance_sync(b"not a JPEG", camera_id=camera_id)
+        with pytest.raises(CameraNotAllowedError, match="face enhancement"):
+            await enhancer.enhance(b"not a JPEG", camera_id=camera_id)
+        assert enhancer.failed == enhancer.enhanced == enhancer.loads == 0
+        assert enhancer.last_error is None
+        assert _decode(await enhancer.enhance(_face_jpeg(), camera_id="cam:outdoor")).format == "JPEG"
+    finally:
+        await enhancer.close()
 
 
 def test_pillow_backend_preserves_skin_tone():
@@ -471,7 +536,7 @@ def _worker(tmp_path, *, enhancer: FaceEnhancer | None) -> WorkerService:
         vocab=None,  # type: ignore[arg-type]
         notifier=None,  # type: ignore[arg-type]
         client_ssl_context=ssl.create_default_context(),
-        media_fingerprint="00",
+        media_fingerprint="0" * 64,
         enhancer=enhancer,
     )
 
@@ -513,17 +578,76 @@ async def test_worker_admits_face_and_counts_queue(tmp_path):
 )
 async def test_worker_rejects_invalid_enhance(tmp_path, over, code):
     w = _worker(tmp_path, enhancer=FaceEnhancer(EnhanceConfig(enabled=True, backend="pillow")))
+    w.config.enhance.allowed_cameras = ["other-camera"]
     with pytest.raises(CommandError) as err:
         await w.submit({"command": "enhanceImage", "payload": _enhance_body(**over)})
     assert err.value.code == code
     assert w.status()["queued"] == 0 and w.status()["enhance"] == 0
+    assert w.status()["enhanceSkipped"] == {"camera": 0}
 
 
 async def test_worker_rejects_when_enhancer_disabled(tmp_path):
     w = _worker(tmp_path, enhancer=None)
+    w.config.enhance.allowed_cameras = ["other-camera"]
     with pytest.raises(CommandError) as err:
         await w.submit({"command": "enhanceImage", "payload": _enhance_body()})
     assert err.value.code == 95
+    assert w.status()["enhanceSkipped"] == {"camera": 0}
+
+
+@pytest.mark.parametrize(
+    "camera,camera_id,query,expected",
+    [
+        (" ", "cam:outdoor", "type=face", "cam:outdoor"),
+        (" ", " ", "camera=%20&cameraId=cam:outdoor", "cam:outdoor"),
+        ("", "", "camera=cam:outdoor&cameraId=cam-outdoor", "cam:outdoor"),
+        ("cam:outdoor", "", "camera=other", None),
+        (" ", "cam:outdoor", "camera=other", None),
+        ("", "", "camera=cam:outdoor&cameraId=other", None),
+        ("other", "cam:outdoor", "camera=cam:outdoor", None),
+        ("", "other", "camera=cam:outdoor", None),
+        (" ", "", "camera=%20", None),
+    ],
+)
+async def test_worker_enhance_camera_precedence(tmp_path, camera, camera_id, query, expected):
+    w = _worker(tmp_path, enhancer=FaceEnhancer(EnhanceConfig(backend="pillow")))
+    w.config.enhance.allowed_cameras = ["CAM-OUTDOOR"]
+    body = _enhance_body(
+        camera=camera,
+        cameraId=camera_id,
+        reqUrl=f"/internal/aiprocessors/image/img42?{query}",
+    )
+    if expected is None:
+        with pytest.raises(CommandError) as err:
+            await w.submit({"command": "enhanceImage", "payload": body})
+        assert err.value.code == 95
+        assert w.status()["enhanceSkipped"] == {"camera": 1}
+        assert w.status()["queued"] == 0
+    else:
+        await w.submit({"command": "enhanceImage", "payload": body})
+        assert w._queue.get_nowait().payload["camera"] == expected
+        assert w.status()["enhanceSkipped"] == {"camera": 0}
+
+
+async def test_worker_rechecks_queued_enhance_before_fetching(tmp_path, caplog, monkeypatch):
+    w = _worker(tmp_path, enhancer=FaceEnhancer(EnhanceConfig(backend="pillow")))
+    await w.submit({"command": "enhanceImage", "payload": _enhance_body()})
+    w.config.enhance.allowed_cameras = ["another-camera"]
+
+    async def unexpected_fetch(_url):
+        raise AssertionError("excluded enhancement fetched media")
+
+    monkeypatch.setattr(w, "_fetch_bytes", unexpected_fetch)
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await w.start()
+        try:
+            await asyncio.wait_for(w._queue.join(), timeout=5)
+        finally:
+            await w.stop()
+    status = w.status()
+    assert status["enhanceSkipped"] == {"camera": 1}
+    assert status["enhanceCompleted"] == status["enhanceFailed"] == status["completed"] == status["failed"] == 0
+    assert "Skipping enhanceImage object=obj7 cam=cam1 reason=camera" in caplog.messages
 
 
 # --------------------------------------------------------------------------------------
@@ -537,7 +661,8 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-async def test_e2e_enhance_image_loopback(tmp_path: Path):
+@pytest.mark.parametrize("restrict_cameras", [False, True])
+async def test_e2e_enhance_image_loopback(tmp_path: Path, restrict_cameras, caplog):
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -646,6 +771,8 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
     cfg.embeddings.enabled = False
     cfg.enhance.enabled = True
     cfg.enhance.backend = "pillow"
+    if restrict_cameras:
+        cfg.enhance.allowed_cameras = ["CAM-1"]
 
     class _NoVision:
         async def close(self) -> None:
@@ -694,6 +821,15 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         assert bad.header["errorCode"] == 22
         assert "type" in bad.header["error"]
 
+        if restrict_cameras:
+            caplog.clear()
+            with caplog.at_level(logging.INFO, logger="keystone.worker"):
+                rejected = await command("enhanceImage", _enhance_body(camera="cam2"))
+            assert rejected.header["errorCode"] == 95
+            assert not fetches and not stored
+            assert "Skipping enhanceImage object=obj7 cam=cam2 reason=camera" in caplog.messages
+            assert all(record.levelno < logging.WARNING for record in caplog.records)
+
         resp = await command("enhanceImage", _enhance_body())
         assert resp.header["errorCode"] == 0
         assert resp.body == {"status": "queued", "operation": "enhanceImage"}
@@ -721,6 +857,7 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         await asyncio.wait_for(runtime.worker._queue.join(), timeout=5)
         status = runtime.get_status()
         assert status["worker"]["enhanceCompleted"] == 1
+        assert status["worker"]["enhanceSkipped"] == {"camera": int(restrict_cameras)}
         assert status["worker"]["enhance"] == 0
         assert status["enhance"]["enhanced"] == 1
         assert status["enhance"]["backend"] == "pillow"

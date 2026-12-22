@@ -42,6 +42,7 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 
 from .config import AccelerationConfig, SttConfig
 from .ort_runtime import (
@@ -623,7 +624,7 @@ class Transcriber(Protocol):
     name: str
 
     async def prepare(self) -> None: ...
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]: ...
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]: ...
     def status(self) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -847,7 +848,9 @@ class WhisperOnnxTranscriber:
         self.decoder_quantization = None
 
     # ---- inference -----------------------------------------------------------------------
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         if not self._ready:
             await self.prepare()
         started = time.monotonic()
@@ -1122,7 +1125,9 @@ class OpenAICompatibleTranscriber:
             await self._session.close()
         self._session = None
 
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         max_samples = int(max(1.0, float(self.config.max_audio_seconds)) * SAMPLE_RATE)
         audio = np.asarray(audio, dtype=np.float32)[:max_samples]
         if audio.size == 0:

@@ -84,8 +84,13 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `enabled` | `true` | `KEYSTONE_WEB_ENABLED` | Serve the dashboard. Disable it, or give each instance a distinct `port`, when several Keystone processes share a host. |
 | `bind_host` | `127.0.0.1` | `KEYSTONE_WEB_BIND_HOST` | Localhost by default, so captions and metadata are not exposed unauthenticated on the LAN. Set `0.0.0.0` only on a trusted management network or behind an authenticating reverse proxy. |
 | `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
-| `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | If a proxy terminates TLS, set the exact browser origin for Animals edits, e.g. `https://dashboard.example:8443`. Omit paths, trailing slashes and the default port. Empty uses the request scheme and host. Keystone ignores forwarded headers. |
+| `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | One exact HTTPS origin for a dashboard behind a proxy that terminates TLS, e.g. `https://dashboard.example:8443`. Keystone uses the request scheme and host only when both origin settings are empty. |
+| `external_origins` | `[]` | `KEYSTONE_WEB_EXTERNAL_ORIGINS` | Exact HTTP or HTTPS origins for a dashboard reached through multiple URLs, e.g. `[https://dashboard.example, http://192.0.2.10:8088]`. Separate entries with commas in the environment variable. |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
+
+For Animals edits, photo uploads and threshold previews, Keystone accepts a browser's `Origin` if it matches either setting. The same check applies to dashboard perception requests when no bearer token is configured. If you set either origin option, include every origin you use, including your local URL. Keystone ignores forwarded headers.
+
+Use lowercase hostnames and write IPv4 addresses in full dotted decimal form. Omit paths (including Home Assistant Ingress prefixes), trailing slashes, default ports and wildcards.
 
 ## cameras [#cameras]
 

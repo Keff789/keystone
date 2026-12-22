@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 from PIL import Image, ImageFilter, ImageOps
 
 from .brand import USER_AGENT
@@ -527,8 +528,12 @@ class FaceEnhancer:
         restored = Image.fromarray(rgb)
         return restored.resize(fit_within(restored.size, self.max_side), Image.Resampling.LANCZOS)
 
-    def enhance_sync(self, data: bytes, kind: str = "face") -> bytes:
+    def enhance_sync(
+        self, data: bytes, kind: str = "face", *, camera_id: str | None = None,
+    ) -> bytes:
         """Return a JPEG for a face (default), plate, or object crop."""
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for face enhancement")
         if kind not in ("face", "plate", "object"):
             raise ValueError(f"Unknown enhancement kind {kind!r}")
         with self._lock:
@@ -586,8 +591,10 @@ class FaceEnhancer:
         self.last_elapsed_ms = int((self._last_used - started) * 1000)
         return jpeg
 
-    async def enhance(self, data: bytes, kind: str = "face") -> bytes:
-        jpeg = await asyncio.to_thread(self.enhance_sync, data, kind)
+    async def enhance(
+        self, data: bytes, kind: str = "face", *, camera_id: str | None = None,
+    ) -> bytes:
+        jpeg = await asyncio.to_thread(self.enhance_sync, data, kind, camera_id=camera_id)
         self._arm_idle_unload()
         return jpeg
 

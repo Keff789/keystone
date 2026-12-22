@@ -100,10 +100,11 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
 
 
 class CommandError(Exception):
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, *, log_level: int = logging.WARNING) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.log_level = log_level
 
 
 async def join_cancelled_task(task: asyncio.Task[Any]) -> None:
@@ -863,7 +864,7 @@ class ControlService:
                 reply = make_response(req_id, result, error=None, error_code=0)
                 reset_committed = action == "factoryReset"
             except CommandError as exc:
-                LOG.warning("Command %s rejected (%d): %s", action, exc.code, exc.message)
+                LOG.log(exc.log_level, "Command %s rejected (%d): %s", action, exc.code, exc.message)
                 reply = make_response(req_id, {}, error=exc.message, error_code=exc.code)
             except Exception as exc:
                 LOG.exception("Command %s failed: %s", action, exc)

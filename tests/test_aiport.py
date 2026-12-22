@@ -6049,6 +6049,81 @@ async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
         await server.wait_closed()
 
 
+@pytest.mark.parametrize(
+    ("local_only", "with_sink"),
+    [(True, False), (False, False), (True, True)],
+    ids=["ui-local", "onvif", "ui-with-sink"],
+)
+@pytest.mark.parametrize("try_vaapi", [False, True], ids=["avc-tag-rejected", "vaapi-failed"])
+async def test_flv_relay_avc_failure_reports_by_use(monkeypatch, caplog, local_only, with_sink, try_vaapi):
+    avc_rejection = "[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'"
+    vaapi_error = "[h264_vaapi @ 0x123] No usable encoding entrypoint found."
+    attempts = []
+
+    async def launch(*args, **_kwargs):
+        codec = args[args.index("-c:v") + 1]
+        attempts.append(codec)
+        stdout = asyncio.StreamReader()
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_data((f"{vaapi_error if codec == 'h264_vaapi' else avc_rejection}\n").encode())
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    caplog.set_level(logging.INFO, logger=aiport_flv.__name__)
+    transcode = aiport_flv.VaapiTranscode(device="/dev/dri/renderD128", hardware_decode=False, cqp=None)
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_HEVC", rtsp_url="rtsp://192.0.2.10/stream",
+        include_audio=False, local_only=local_only, vaapi_transcode=transcode if try_vaapi else None,
+        local_consumers_wanted=lambda: True,
+    )
+    server, port = await _start_discard_ingest_server()
+    if with_sink:
+        relay.set_channel("video1", f"tcp://127.0.0.1:{port}", "CAM_HEVC_0")
+    subscriber = relay.subscribe_local()
+    try:
+        task = relay._task
+        assert task is not None
+        await asyncio.wait_for(task, 3)
+        assert attempts == (["copy", "h264_vaapi"] if try_vaapi else ["copy"])
+        assert relay.avc_incompatible and relay.unavailable
+        assert subscriber.closed and subscriber.source_ended
+        assert await asyncio.wait_for(subscriber.read(), 1) is None
+        relay.start()
+        assert relay._task is task
+
+        records = [record for record in caplog.records if record.name == aiport_flv.__name__]
+        (unavailable,) = [record for record in records if record.getMessage().startswith("FLV relay for CAM_HEVC unavailable")]
+        assert relay.last_error is not None
+        if local_only and not with_sink:
+            assert unavailable.levelno == logging.INFO
+            assert not any(record.levelno >= logging.WARNING for record in records)
+            assert "direct RTSP for local consumers" in unavailable.getMessage()
+            assert "direct RTSP for local consumers" in relay.last_error
+            assert "live view and recording" not in unavailable.getMessage()
+            assert "live view and recording" not in relay.last_error
+            assert (vaapi_error if try_vaapi else avc_rejection) in relay.last_error
+        else:
+            h264_required = (
+                "AI Port live view and recording require H.264 (AVC). "
+                "Set the camera's main stream encoding to H.264"
+            )
+            if try_vaapi:
+                assert relay.last_error.startswith(
+                    f"Re-encoding the camera stream to H.264 with VA-API failed, and {h264_required} (",
+                )
+                assert relay.last_error.endswith(f"(ffmpeg: {vaapi_error}))")
+            else:
+                assert relay.last_error == f"RuntimeError: {h264_required} (ffmpeg: {avc_rejection})"
+            assert unavailable.levelno == logging.WARNING
+            assert unavailable.getMessage() == f"FLV relay for CAM_HEVC unavailable ({relay.last_error})"
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
 def test_aiport_status_reports_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.resolve_defaults()
@@ -6067,6 +6142,160 @@ def test_aiport_status_reports_avc_incompatible_relay(tmp_path: Path, monkeypatc
     relay.avc_incompatible = True
     (incompatible,) = service.status()["pairedCameras"]
     assert incompatible["avcIncompatible"] is True and incompatible["relayError"] == relay.last_error
+
+
+@pytest.fixture
+def aiport_pairing_service(tmp_path: Path, monkeypatch) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.substream_discovery = False
+    cfg.acceleration.enabled = False
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    return svc
+
+
+@pytest.mark.parametrize(
+    ("rpc", "source"),
+    [
+        pytest.param("UiStreamControl", {"ip": "192.0.2.1", "port": 7447, "uri": "stream"}, id="ui-restream"),
+        pytest.param("UiStreamControl", {"streamUrl": "rtsp://192.0.2.1:7447/stream"}, id="ui-url"),
+        pytest.param("OnvifStreamControl", {"streamUrl": "rtsp://192.0.2.1:7447/stream"}, id="onvif-url"),
+    ],
+)
+async def test_paired_camera_avc_status_depends_on_rpc_and_sink(aiport_pairing_service, rpc, source):
+    svc = aiport_pairing_service
+    device_id = "AABBCCDDEEFF"
+    try:
+        await svc._dispatch_rpc(rpc, {"deviceID": device_id, "streaming": True, **source})
+        cam = svc._cameras[device_id]
+        relay = cam.relay
+        assert relay is not None
+        relay.avc_incompatible = relay.unavailable = True
+        relay.last_error = "Test encoder error"
+
+        reports_error = rpc == "OnvifStreamControl"
+        (local_status,) = svc.status()["pairedCameras"]
+        assert local_status["avcIncompatible"] is reports_error
+        assert local_status["relayError"] == (relay.last_error if reports_error else None)
+        assert cam.ui_stream is (not reports_error)
+        assert cam.ui_source == (source if "ip" in source else None)
+        assert svc._local_flv_relay(cam) is None
+        assert relay.avc_incompatible and relay.unavailable
+
+        await svc._dispatch_rpc("ChangeVideoSettings", {
+            "deviceID": device_id,
+            "video": {"video1": {"avSerializer": {"destinations": ["tcp://192.0.2.1:7550"]}}},
+        })
+        (sink_status,) = svc.status()["pairedCameras"]
+        assert sink_status["avcIncompatible"] is True
+        assert sink_status["relayError"] == relay.last_error
+    finally:
+        await svc.stop()
+
+
+async def test_ui_stream_control_later_sink_upgrades_error_and_ignores_substream_only_channels(
+    aiport_pairing_service, monkeypatch, caplog,
+):
+    svc = aiport_pairing_service
+    device_id = "AABBCCDDEEFF"
+    avc_rejection = "[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'"
+
+    async def launch(*_args, **_kwargs):
+        stdout = asyncio.StreamReader()
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(f"{avc_rejection}\n".encode())
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    caplog.set_level(logging.INFO, logger=aiport_flv.__name__)
+    try:
+        await svc._dispatch_rpc("UiStreamControl", {
+            "deviceID": device_id,
+            "streaming": True,
+            "ip": "192.0.2.1",
+            "port": 7447,
+            "uri": "stream",
+        })
+        cam = svc._cameras[device_id]
+        relay = cam.relay
+        assert relay is not None
+        # Simulate a substream-only channel (e.g. preserved across a same-URL re-pair) that is
+        # not assigned to the main relay.
+        cam.channels["video2"] = ("tcp://192.0.2.1:7551", f"{device_id}_1")
+        # Run the real relay failure loop without the start() patch from the fixture.
+        subscriber = relay.subscribe_local()
+        relay._task = asyncio.create_task(relay._run_loop())
+        await asyncio.wait_for(relay._task, 3)
+        assert subscriber.closed and relay.avc_incompatible and relay.unavailable
+
+        # Substream-only channels must not flip main-relay status to avcIncompatible.
+        (local_status,) = svc.status()["pairedCameras"]
+        assert local_status["avcIncompatible"] is False
+        assert local_status["relayError"] is None
+        assert not any(
+            r.name == aiport_flv.__name__ and r.levelno >= logging.WARNING for r in caplog.records
+        )
+
+        # Adding a Protect destination to the failed main relay upgrades the tooltip to H.264 guidance.
+        await svc._dispatch_rpc("ChangeVideoSettings", {
+            "deviceID": device_id,
+            "video": {"video1": {"avSerializer": {"destinations": ["tcp://192.0.2.1:7550"]}}},
+        })
+        (sink_status,) = svc.status()["pairedCameras"]
+        assert sink_status["avcIncompatible"] is True
+        assert sink_status["relayError"] is not None
+        assert "AI Port live view and recording require H.264 (AVC)." in sink_status["relayError"]
+        assert "Set the camera's main stream encoding to H.264" in sink_status["relayError"]
+        assert "Falling back to direct RTSP" not in sink_status["relayError"]
+        assert any(
+            r.name == aiport_flv.__name__
+            and r.levelno == logging.WARNING
+            and "require H.264 (AVC)" in r.getMessage()
+            for r in caplog.records
+        )
+    finally:
+        await svc.stop()
+
+
+async def test_repairing_camera_with_different_stream_control_updates_relay_mode(aiport_pairing_service):
+    svc = aiport_pairing_service
+    device_id = "AABBCCDDEEFF"
+    ui_source = {"ip": "192.0.2.1", "port": 7447, "uri": "stream"}
+    pair = {"deviceID": device_id, "streaming": True, "streamUrl": "rtsp://192.0.2.1:7447/stream"}
+    try:
+        await svc._dispatch_rpc("OnvifStreamControl", pair)
+        cam = svc._cameras[device_id]
+        first = cam.relay
+        assert first is not None
+        assert not cam.ui_stream and not first.local_only
+        first_subscriber = first.subscribe_local()
+
+        await svc._dispatch_rpc("UiStreamControl", {**pair, **ui_source})
+        assert cam.relay is first
+        assert not first_subscriber.closed
+        assert cam.ui_stream and first.local_only
+        assert cam.ui_source == ui_source
+
+        await svc._dispatch_rpc("OnvifStreamControl", pair)
+        assert cam.relay is first
+        assert not first_subscriber.closed
+        assert not cam.ui_stream and not first.local_only
+        assert cam.ui_source is None
+
+        # An avc_incompatible relay is still recreated with the new stream-control mode.
+        first.avc_incompatible = True
+        await svc._dispatch_rpc("UiStreamControl", {**pair, **ui_source})
+        assert cam.relay is not None and cam.relay is not first
+        assert first_subscriber.closed
+        assert cam.ui_stream and cam.relay.local_only
+        assert cam.ui_source == ui_source
+    finally:
+        await svc.stop()
 
 
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
@@ -8553,3 +8782,71 @@ async def test_aiport_run_loop_resets_backoff_after_stable_connection(
     await svc._run_loop()
 
     assert sleeps == [1.0, 2.0, 1.0, 2.0]
+
+
+def test_aiport_smart_detect_settings_warns_once_on_empty_types_with_populated_zones(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc, cam = _analyzer_camera(tmp_path, device_id="CAM1")
+    zone = {"1": {"coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000], "objectTypes": ["person", "vehicle", "face"]}}
+    empty_payload = {"deviceID": "CAM1", "enableSmartDetect": [], "zones": zone}
+
+    def warnings() -> list[str]:
+        return [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        # Transition to empty top-level types while zones carry types -> warns once, stays disabled
+        svc._handle_smart_detect_settings(empty_payload)
+        assert cam.enabled_types == set()
+        assert cam.tracker is not None and cam.tracker.allowed_types == set()
+        assert len(warnings()) == 1
+        msg = warnings()[0]
+        assert "CAM1" in msg
+        assert "face, person, vehicle" in msg
+        assert "Settings -> Intelligence -> Legal Permissions" in msg
+        assert "Remote Access" in msg
+        assert "pactsafe.io" in msg
+
+        # Repeated identical RPCs and unrelated partial RPCs do not spam
+        svc._handle_smart_detect_settings(empty_payload)
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "isLprCamera": 0})
+        assert len(warnings()) == 1
+        assert cam.enabled_types == set()
+
+        # Non-empty types re-arm the warning for a future transition
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": ["person"], "zones": zone})
+        assert cam.enabled_types == {"person"}
+        assert len(warnings()) == 1
+
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": [], "zones": zone})
+        assert cam.enabled_types == set()
+        assert cam.tracker.allowed_types == set()
+        assert len(warnings()) == 2
+
+        # Split updates: empty types arrive first, populated zones arrive in a later RPC
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": ["person"], "zones": {}})
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": []})
+        assert len(warnings()) == 2
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "zones": zone})
+        assert cam.enabled_types == set()
+        assert len(warnings()) == 3
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "zones": zone})
+        assert len(warnings()) == 3
+
+
+def test_aiport_smart_detect_settings_silent_when_zones_have_no_object_types(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc, cam = _analyzer_camera(tmp_path, device_id="CAM1")
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": []})
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": [], "zones": {}})
+        svc._handle_smart_detect_settings(
+            {
+                "deviceID": "CAM1",
+                "enableSmartDetect": [],
+                "zones": {"1": {"coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000], "objectTypes": []}},
+            }
+        )
+    assert cam.enabled_types == set()
+    assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]

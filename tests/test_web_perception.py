@@ -9,7 +9,7 @@ from keystone_perception.vlm import VisionClient, VisionConfig
 from keystone.event_clips import EventClips
 from keystone.web_ui import create_status_app
 
-PATHS = ["/v1/detect-diff", "/v1/extract-frame", "/v1/vlm/json"]
+PATHS = ["/v1/detect-diff", "/v1/extract-frame", "/v1/crop-frame", "/v1/vlm/json"]
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -69,3 +69,16 @@ async def test_external_origin_and_authenticated_requests():
     async with TestClient(TestServer(app)) as http:
         headers = {"Origin": origin, "Authorization": f"Bearer {token}"}
         assert (await http.post(path, headers=headers, json={})).status == 503
+
+
+async def test_perception_accepts_every_configured_origin():
+    path = "/v1/vlm/json"
+    app = create_status_app(
+        dict, list, external_origin="https://dashboard.example", external_origins=["http://192.0.2.10:8088"],
+    )
+    async with TestClient(TestServer(app)) as http:
+        for origin in ("https://dashboard.example", "http://192.0.2.10:8088"):
+            assert (await http.post(path, headers={"Origin": origin}, json={})).status == 503
+        for origin in ("http://dashboard.example", "https://192.0.2.10:8088", "https://other.example", "null"):
+            assert (await http.post(path, headers={"Origin": origin}, json={})).status == 403
+        assert (await http.post(path, json={})).status == 503  # no Origin header: not a browser request

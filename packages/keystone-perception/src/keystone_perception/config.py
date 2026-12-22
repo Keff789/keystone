@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,6 +15,16 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 def normalize_camera_id(camera_id: str) -> str:
     """Normalize a camera ID (MAC-style or opaque) for comparison."""
     return camera_id.replace(":", "").replace("-", "").strip().upper()
+
+
+def camera_allowed(allowed_cameras: Sequence[str], camera_id: str | None) -> bool:
+    """Return True when ``allowed_cameras`` is empty or matches ``camera_id``."""
+    if not allowed_cameras:
+        return True
+    normalized = normalize_camera_id(camera_id or "")
+    return bool(normalized) and any(
+        normalize_camera_id(allowed) == normalized for allowed in allowed_cameras
+    )
 
 
 @dataclass
@@ -44,12 +55,7 @@ class VisionConfig:
     allowed_cameras: list[str] = field(default_factory=list)
 
     def allows_camera(self, camera_id: str | None) -> bool:
-        if not self.allowed_cameras:
-            return True
-        normalized = normalize_camera_id(camera_id or "")
-        return bool(normalized) and any(
-            normalize_camera_id(allowed) == normalized for allowed in self.allowed_cameras
-        )
+        return camera_allowed(self.allowed_cameras, camera_id)
 
     @property
     def captions_enabled(self) -> bool:

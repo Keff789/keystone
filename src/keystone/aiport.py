@@ -254,6 +254,7 @@ class PairedCameraState:
     relay_channel: str = "video1"
     channels: dict[str, tuple[str, str]] = field(default_factory=dict)
     enabled_types: set[str] = field(default_factory=lambda: {"person", "vehicle", "animal"})
+    empty_smart_detect_warned: bool = False
     zones: list[SmartZone] | None = None
     exclude_zones: list[SmartZone] = field(default_factory=list)
     lines: list[SmartLine] = field(default_factory=list)
@@ -319,6 +320,7 @@ class PairedCameraState:
     hwaccel_backend: str | None = None
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
+    ui_stream: bool = False  # UiStreamControl may supply only a stream URL.
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
 
@@ -1235,10 +1237,8 @@ class AiPortService:
                         (cam.relay and cam.relay.running)
                         or (cam.substream_relay and cam.substream_relay.running)
                     ),
-                    "avcIncompatible": bool(cam.relay and cam.relay.avc_incompatible),
-                    "relayError": (
-                        cam.relay.last_error if cam.relay and cam.relay.avc_incompatible else None
-                    ),
+                    "avcIncompatible": bool(cam.relay and cam.relay.protect_avc_incompatible),
+                    "relayError": cam.relay.protect_avc_error if cam.relay else None,
                     "channels": {
                         **(cam.relay.channel_status() if cam.relay else {}),
                         **(cam.substream_relay.channel_status() if cam.substream_relay else {}),
@@ -2460,6 +2460,9 @@ class AiPortService:
             cam.motion_video = None
             cam.stopping_pipelines = False
 
+        cam.ui_stream = not onvif
+        if onvif:
+            cam.ui_source = None
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
@@ -2475,6 +2478,8 @@ class AiPortService:
             cam.motion_video.enabled = cam.camera_motion_selected
         if cam.relay is not None:
             cam.relay.motion_video = cam.motion_video
+            if isinstance(cam.relay, FlvStreamRelay):
+                cam.relay.local_only = cam.ui_stream
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
@@ -2558,6 +2563,7 @@ class AiPortService:
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
+            local_only=cam.ui_stream,
             vaapi_transcode=self._relay_vaapi_transcode(),
         )
         for channel, (destination, stream_name) in cam.channels.items():
@@ -3092,14 +3098,41 @@ class AiPortService:
                 )
                 allowed = {str(t) for t in obj_types if str(t) in supported}
                 cam.enabled_types = allowed
+                if obj_types:
+                    cam.empty_smart_detect_warned = False
                 if "package" not in allowed and cam.package_state is not None:
                     cam.package_state.reset()
                 if cam.tracker is not None:
                     cam.tracker.allowed_types = self._tracker_types(cam)
-            if "zones" in payload and isinstance(payload.get("zones"), dict):
+            updated_zones = "zones" in payload and isinstance(payload.get("zones"), dict)
+            if updated_zones:
                 cam.zones = parse_protect_zones(payload["zones"])
                 if cam.tracker is not None:
                     cam.tracker.zones = list(cam.zones)
+            if (
+                not cam.enabled_types
+                and cam.zones
+                and not cam.empty_smart_detect_warned
+                and (
+                    (isinstance(obj_types, list) and not obj_types)
+                    or (obj_types is None and updated_zones)
+                )
+            ):
+                zone_types = sorted(
+                    {t for z in cam.zones if z.object_types for t in z.object_types}
+                )
+                if zone_types:
+                    cam.empty_smart_detect_warned = True
+                    LOG.warning(
+                        "AI Port camera %s: Protect disabled all smart detection types "
+                        "while zones still list %s; detections stay disabled. If detections "
+                        "should be enabled on Protect 7.4.114+, verify the camera's smart "
+                        "detection settings and accept the Smart Detection agreement in "
+                        "Settings -> Intelligence -> Legal Permissions (requires Remote "
+                        "Access and reachability to pactsafe.io).",
+                        dev_id,
+                        ", ".join(zone_types),
+                    )
             if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
                 exclusions = parse_protect_zones(payload["excludeZones"])
                 if bool(exclusions) != bool(cam.exclude_zones):

@@ -248,6 +248,14 @@ With vision enabled, Keystone keeps processing video and image event captions pa
 
 To stop spending compute on expired captions, set `vision.process_past_deadline: false` or `KEYSTONE_VISION_PROCESS_PAST_DEADLINE=false`. This restores the 120-second limit from admission, including time spent waiting.
 
+## Consoles with a Built-in AI Controller [#built-in-ai-controller]
+
+On consoles such as the UNVR G2 and UNVR G2 Pro, Protect routes live detections (`recognizeKeyFrames`) to the processor with the lowest queue depth (`UI_TASK_NUM`). When Keystone and the Built-in AI Controller tie, Protect picks one at random. Events routed to the Built-in AI Controller are indexed for Find Anything and searchable with [`laion-vit-l-14`](/docs/features/find-anything/#built-in-ai-controller), but get no automatic description because Keystone never receives them.
+
+Expect roughly half of live detections to have no automatic description when both processors are idle, and more during bursts while Keystone is busy with a video caption, image description, or speech-to-text job and the Built-in AI Controller stays at queue depth `0`.
+
+Open a missed event and request an **AI Summary** to generate a description on Keystone. A faster vision model or a lower `vision.max_frames` shortens busy periods, though Protect still splits idle detections between both processors.
+
 ## On-demand AI Summary time limit [#ai-summary-time-limit]
 
 When you request an AI Summary in Protect, Protect sends a `RequestAI` command over the control connection (TCP `7442`) with target `:7968/on_demand_inference` and `timeoutMs: 15000`. Keystone has those 15 seconds to reply, including time spent in the queue, fetching media, waiting for the model and running inference. Automatic event captions get 120 seconds.

@@ -137,6 +137,7 @@ With `enhance.enabled: true`, Keystone answers Protect's **Enhance** button on f
 enhance:
   enabled: true
   backend: gfpgan                   # gfpgan | pillow
+  allowed_cameras: []               # e.g. [cam_front_door, cam_driveway]
   # model_dir: /state/models/gfpgan # Defaults to <state_dir>/models/gfpgan
   auto_download: true               # Pinned Hugging Face commit, SHA-256 verified before loading
   preload: false                    # false = load on the first Enhance request
@@ -145,6 +146,8 @@ enhance:
   jpeg_quality: 92
   idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
 ```
+
+Set `enhance.allowed_cameras` to the Protect camera IDs eligible for face enhancement. An empty list or YAML `null` allows all cameras. A non-empty list rejects unlisted or unidentified cameras before Keystone fetches the face crop. Matching ignores case, colons, and hyphens. To override the YAML, set `KEYSTONE_ENHANCE_ALLOWED_CAMERAS` to a comma-separated list. Face enhancement, Speech-to-Text, and AI captions each have their own allowlist.
 
 ## Face settings [#settings]
 

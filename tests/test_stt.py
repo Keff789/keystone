@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from keystone_perception.vlm import CameraNotAllowedError
 
 from keystone import stt as stt_mod
 from keystone.config import Config, SttConfig, load_config
@@ -125,12 +127,14 @@ class _FakeTranscriber:
         self.segments = segments or []
         self.exc = exc
         self.calls: list[int] = []
+        self.cameras: list[str | None] = []
 
     async def prepare(self) -> None:
         return None
 
-    async def transcribe(self, audio: np.ndarray):
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None):
         self.calls.append(int(audio.size))
+        self.cameras.append(camera_id)
         if self.exc is not None:
             raise self.exc
         return list(self.segments)
@@ -390,10 +394,40 @@ async def test_worker_admits_stt_with_priority_and_counts(tmp_path):
         await worker.submit({"command": "speechToText", "payload": {"camera": "c", "event": "e"}})
 
     disabled = _worker(cfg, None)
+    cfg.stt.allowed_cameras = ["another-camera"]
     with pytest.raises(ValueError, match="disabled"):
         await disabled.submit(
             {"command": "speechToText", "payload": {"camera": "c", "event": "e", "reqUrl": "/x"}}
         )
+    assert disabled.status()["sttSkipped"] == {"camera": 0}
+
+
+@pytest.mark.parametrize("field", ["camera", "event", "reqUrl"])
+async def test_worker_rejects_whitespace_stt_fields_before_queueing(tmp_path, field):
+    cfg = _stt_config(tmp_path)
+    cfg.stt.allowed_cameras = ["another-camera"]
+    worker = _worker(cfg, _FakeTranscriber())
+    body = {"camera": "cam", "event": "evt", "reqUrl": "/export", field: " \t "}
+    with pytest.raises(ValueError, match=field):
+        await worker.submit({"command": "speechToText", "payload": body})
+    assert worker.status()["queued"] == 0
+    assert worker.status()["sttSkipped"] == {"camera": 0}
+
+
+@pytest.mark.parametrize("backend", [OpenAICompatibleTranscriber, WhisperOnnxTranscriber])
+@pytest.mark.parametrize("kwargs", [{}, {"camera_id": "cam-indoor"}])
+async def test_stt_camera_allowlist_precedes_http_and_model_loading(tmp_path, backend, kwargs):
+    cfg = SttConfig(
+        model_dir=str(tmp_path), auto_download=False, allowed_cameras=["CAM-OUTDOOR"],
+    )
+    transcriber = backend(cfg)
+    try:
+        with pytest.raises(CameraNotAllowedError, match="speech-to-text"):
+            await transcriber.transcribe(np.zeros(16_000, dtype=np.float32), **kwargs)
+        assert transcriber.last_error is None
+        assert transcriber.transcriptions == 0
+    finally:
+        await transcriber.close()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1388,7 +1422,8 @@ class _NullVision:
 
 
 @needs_ffmpeg
-async def test_e2e_loopback_speech_to_text(tmp_path):
+@pytest.mark.parametrize("restrict_cameras", [False, True])
+async def test_e2e_loopback_speech_to_text(tmp_path, restrict_cameras, caplog):
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -1471,6 +1506,8 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
     cfg.vision.provider = "disabled"
     cfg.web.enabled = False
     cfg.stt.enabled = True
+    if restrict_cameras:
+        cfg.stt.allowed_cameras = ["CAM:GATE"]
 
     fake = _FakeTranscriber([SttSegment(100, 1_400, "Package for you.")])
     runtime = KeystoneRuntime(cfg, embedder=_NullEmbedder(), vision=_NullVision(), stt=fake)  # type: ignore[arg-type]
@@ -1498,23 +1535,21 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
         await asyncio.wait_for(control_ready.wait(), timeout=10)
 
         ws: web.WebSocketResponse = ws_holder["ws"]
-        req_id, frame = make_request(
-            "speechToText",
-            {
-                "camera": "cam-gate",
-                "event": "evt-stt-1",
-                "channel": 0,
-                "start": 1_700_000_000_000,
-                "end": 1_700_000_003_000,
-                "type": "rotating",
-                "format": "mp4",
-                "skipVideo": True,
-                "createEvent": False,
-                "reqUrl": "/internal/aiprocessors/video/export?camera=cam-gate&channel=0"
-                "&start=1700000000000&end=1700000003000&type=rotating&format=mp4&skipVideo=true",
-                "resUrl": "/internal/aiprocessors/speech-to-text",
-            },
-        )
+        body = {
+            "camera": "cam-gate",
+            "event": "evt-stt-1",
+            "channel": 0,
+            "start": 1_700_000_000_000,
+            "end": 1_700_000_003_000,
+            "type": "rotating",
+            "format": "mp4",
+            "skipVideo": True,
+            "createEvent": False,
+            "reqUrl": "/internal/aiprocessors/video/export?camera=cam-gate&channel=0"
+            "&start=1700000000000&end=1700000003000&type=rotating&format=mp4&skipVideo=true",
+            "resUrl": "/internal/aiprocessors/speech-to-text",
+        }
+        req_id, frame = make_request("speechToText", body)
         await ws.send_bytes(frame)
         await asyncio.wait_for(callback_event.wait(), timeout=20)
 
@@ -1547,6 +1582,40 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
         assert status["stt"]["enabled"] is True
         assert status["stt"]["completed"] == 1 and status["stt"]["segments"] == 1
         assert status["worker"]["sttCompleted"] == 1
+        assert status["worker"]["sttSkipped"] == {"camera": 0}
+        assert fake.cameras == ["cam-gate"]
+
+        if restrict_cameras:
+            caplog.clear()
+            worker = runtime.worker
+            recent = (list(worker.recent_events), list(worker.recent_activity))
+            with caplog.at_level(logging.INFO, logger="keystone.worker"):
+                for camera, req_camera, logged_cam in (
+                    ("cam-indoor", "cam-indoor", "cam-indoor"),
+                    ("-:-", "-:-", "-:-"),
+                    ("cam-gate", "cam-indoor", "cam-indoor"),
+                ):
+                    callback_event.clear()
+                    event = f"excluded-{camera}-{req_camera}"
+                    excluded = {
+                        **body,
+                        "camera": camera,
+                        "event": event,
+                        "reqUrl": body["reqUrl"].replace("camera=cam-gate", f"camera={req_camera}"),
+                    }
+                    _, frame = make_request("speechToText", excluded)
+                    await ws.send_bytes(frame)
+                    await asyncio.wait_for(callback_event.wait(), timeout=5)
+                    await asyncio.wait_for(worker._queue.join(), timeout=5)
+                    assert callbacks[-1] == {"camera": camera, "event": event, "stt": []}
+                    assert f"Skipping speechToText event={event} cam={logged_cam} reason=camera" in caplog.messages
+            assert len(export_queries) == 1 and fake.cameras == ["cam-gate"]
+            assert (list(worker.recent_events), list(worker.recent_activity)) == recent
+            status = worker.status()
+            assert status["sttSkipped"] == {"camera": 3}
+            assert status["sttCompleted"] == status["sttSegments"] == status["completed"] == 1
+            assert status["sttFailed"] == status["sttEmpty"] == status["failed"] == 0
+            assert all(record.levelno < logging.WARNING for record in caplog.records)
     finally:
         await runtime.stop()
         for runner in runners:

@@ -82,7 +82,7 @@ Protect only adds third-party cameras that speak ONVIF. Reolink and Amcrest came
 
 Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](/docs/hardware/intel/#va-api-transcoding) on a GPU that supports it. Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine.
 
-If the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop. Without an H.264 sub-stream, Protect's live view then only refreshes static snapshots. Detections can still work through direct RTSP analysis.
+For third-party ONVIF cameras, if the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop, and without an H.264 sub-stream Protect's live view only refreshes static snapshots; detections can still work through direct RTSP analysis. Native UniFi cameras paired with the AI Port keep Protect's own live view and recording path, so H.265 streams fall back to direct RTSP analysis without an H.264 warning.
 
 ### A main stream no larger than 3840 × 2160 [#resolution-limit]
 

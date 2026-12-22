@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from keystone import ort_runtime
 from keystone.config import Config
 from keystone.ort_runtime import (
     CPU_EP,
@@ -18,6 +21,7 @@ from keystone.ort_runtime import (
     GpuWatchdog,
     create_onnx_session,
     guard_session,
+    inference_health,
     is_device_lost_error,
     provider_uses_gpu,
 )
@@ -86,6 +90,228 @@ def test_a_stuck_gpu_run_restarts_at_once(watchdog: tuple[GpuWatchdog, list[int]
     status = wd.status()
     assert status["lossModel"] == "vlm:qwen3-vl-2b" and "did not return" in status["lossError"]
     assert status["recentRestarts"] == 1  # counts toward the same restart-loop guard
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_guarded_session_detects_a_blocked_gpu_run(tmp_path, watchdog, monkeypatch, caplog, enabled):
+    wd, calls = watchdog
+    wd.configure(tmp_path, enabled=enabled)
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+    def restart(code):
+        calls.append(code)
+        exited.set()
+
+    wd.handler = restart
+
+    class Backend:
+        def run(self, *, block=False):
+            if block:
+                entered.set()
+                release.wait()
+            return [1]
+
+    session = guard_session(Backend(), label="clip:vision", provider=GPU)
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.05, raising=False)
+    history = tmp_path / "gpu-device-loss.json"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(session.run, block=True)
+        try:
+            assert entered.wait(1)
+            deadline = time.monotonic() + 1
+            while wd.status()["lossDetectedAt"] is None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert wd.status()["lossModel"] == "clip:vision"
+            health = inference_health()["clip:vision"]
+            assert health["failing"] and health["failures"] == 1
+            assert "did not return" in health["lastError"]
+            assert session.run() == [1]
+            assert inference_health()["clip:vision"]["failing"]  # The first call is still blocked.
+            if enabled:
+                assert exited.wait(1)
+                assert calls == [75] and len(json.loads(history.read_text())["restarts"]) == 1
+            else:
+                assert calls == [] and not history.exists()
+        finally:
+            release.set()
+        assert future.result(timeout=1) == [1]
+    health = inference_health()["clip:vision"]
+    assert not health["failing"] and health["failures"] == 1 and health["runs"] == 2
+    assert "returned after" in caplog.text
+
+
+def test_onnx_gpu_hang_timeout_does_not_cover_cpu_fallback(watchdog, monkeypatch):
+    wd, calls = watchdog
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.01, raising=False)
+
+    class FailedGpu:
+        def run(self):
+            raise ValueError("unsupported input")
+
+    class SlowCpu:
+        def run(self):
+            time.sleep(0.06)
+            return [1.0]
+
+    session = ort_runtime.GuardedSession(FailedGpu(), label="test:cpu-fallback", provider=GPU, cpu_fallback=SlowCpu)
+    assert session.run() == [1.0]
+    assert session.provider == CPU_EP
+    assert wd.status()["lossDetectedAt"] is None and calls == []
+
+
+def test_ort_cpu_retry_crossing_hang_timeout_does_not_trigger_gpu_loss(watchdog, monkeypatch):
+    wd, calls = watchdog
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.03, raising=False)
+
+    class SwitchingOrtSession:
+        def __init__(self) -> None:
+            self.providers = [OPENVINO_EP, CPU_EP]
+
+        def get_providers(self) -> list[str]:
+            return list(self.providers)
+
+        def run(self, *_args: Any) -> list[float]:
+            self.providers = [CPU_EP]
+            time.sleep(0.08)
+            return [1.0]
+
+    session = guard_session(SwitchingOrtSession(), label="test:ort-cpu-retry", provider=GPU)
+    assert session.run(None, {}) == [1.0]
+    health = inference_health()["test:ort-cpu-retry"]
+    assert session.provider == CPU_EP and health["provider"] == CPU_EP
+    assert health["failures"] == 0 and not health["failing"]
+    assert wd.status()["lossDetectedAt"] is None and calls == []
+
+
+def test_slow_cpu_fallback_init_does_not_block_gpu_hang_recovery_or_other_sessions(watchdog, monkeypatch):
+    wd, calls = watchdog
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.04, raising=False)
+    init_started, init_release = threading.Event(), threading.Event()
+    hang_started, hang_release = threading.Event(), threading.Event()
+    exited = threading.Event()
+
+    def restart(code: int) -> None:
+        calls.append(code)
+        exited.set()
+
+    wd.handler = restart
+
+    class ClipGpuBackend:
+        def run(self, mode: str) -> list[float]:
+            if mode == "nan":
+                return [float("nan")]
+            hang_started.set()
+            hang_release.wait(5)
+            return [1.0]
+
+    class CpuBackend:
+        def run(self, _mode: str) -> list[float]:
+            return [1.0]
+
+    def slow_cpu_fallback() -> CpuBackend:
+        init_started.set()
+        init_release.wait(5)
+        return CpuBackend()
+
+    class OtherGpuBackend:
+        def run(self) -> list[float]:
+            return [2.0]
+
+    clip = ort_runtime.GuardedSession(
+        ClipGpuBackend(),
+        label="test:clip-concurrent-fallback",
+        provider=GPU,
+        cpu_fallback=slow_cpu_fallback,
+        openvino_require_finite=True,
+    )
+    other = guard_session(OtherGpuBackend(), label="test:other-gpu", provider=GPU)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fallback_future = pool.submit(clip.run, "nan")
+        hang_future = None
+        try:
+            assert init_started.wait(2)
+            hang_future = pool.submit(clip.run, "hang")
+            assert hang_started.wait(2)
+            assert exited.wait(1), "slow CPU fallback init blocked GPU hang recovery"
+            assert calls == [GPU_LOSS_EXIT_CODE]
+            assert wd.status()["lossModel"] == "test:clip-concurrent-fallback"
+            assert other.run() == [2.0]
+        finally:
+            hang_release.set()
+            init_release.set()
+        assert fallback_future.result(timeout=2) == [1.0]
+        assert hang_future is not None and hang_future.result(timeout=2) == [1.0]
+
+
+def test_hung_run_that_later_raises_counts_as_one_failure(tmp_path, watchdog, monkeypatch):
+    wd, calls = watchdog
+    wd.configure(tmp_path, enabled=False)
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.04, raising=False)
+    entered, release = threading.Event(), threading.Event()
+
+    class HungThenFails:
+        def run(self) -> list[float]:
+            entered.set()
+            release.wait(5)
+            raise RuntimeError(LATER)
+
+    session = guard_session(HungThenFails(), label="test:hung-then-raises", provider=GPU)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(session.run)
+        try:
+            assert entered.wait(2)
+            deadline = time.monotonic() + 1
+            while wd.status()["lossDetectedAt"] is None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            while_blocked = inference_health()["test:hung-then-raises"]
+            assert while_blocked["failing"] is True
+            assert while_blocked["failures"] == 1
+            assert while_blocked["consecutiveFailures"] == 1
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError):
+            future.result(timeout=2)
+
+    after = inference_health()["test:hung-then-raises"]
+    assert after["runs"] == 1
+    assert after["failures"] == 1
+    assert after["consecutiveFailures"] == 1
+    assert after["failing"] is False
+    assert calls == []
+
+
+@pytest.mark.parametrize("disarm", ["reset", "clear_history"])
+def test_disarming_watchdog_discards_pending_runs_and_reuses_monitor(tmp_path, watchdog, disarm):
+    wd, calls = watchdog
+    entered, release = threading.Event(), threading.Event()
+
+    class Backend:
+        def run(self, *, block=False):
+            if block:
+                entered.set()
+                release.wait()
+            return [1]
+
+    session = guard_session(Backend(), label="test:pending", provider=GPU)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(session.run, block=True)
+        try:
+            assert entered.wait(1)
+            monitor = wd._monitor_thread
+            assert monitor is not None and monitor.is_alive()
+            with wd._in_flight_cond:
+                assert len(wd._in_flight) == 1
+            getattr(wd, disarm)()
+            with wd._in_flight_cond:
+                assert not wd._in_flight
+            wd.configure(tmp_path)
+            assert session.run() == [1]
+            assert wd._monitor_thread is monitor
+        finally:
+            release.set()
+        assert future.result(timeout=1) == [1]
+    assert wd.status()["lossDetectedAt"] is None and calls == []
 
 
 def test_disabled_watchdog_reports_but_never_exits(tmp_path: Path) -> None:

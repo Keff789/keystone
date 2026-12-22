@@ -220,12 +220,17 @@ def render_metrics(status: Mapping[str, Any]) -> str:
         "Duration of the most recent event caption.",
         _seconds(worker.get("lastLatencyMs")),
     )
-    out.family(
-        "keystone_captions_skipped_total",
-        "counter",
-        "Event captions skipped by Keystone, by reason.",
-        [({"reason": reason}, count) for reason, count in sorted(_sub(worker, "captionsSkipped").items())],
-    )
+    for service, key, help_text in (
+        ("captions", "captionsSkipped", "Event captions skipped by Keystone, by reason."),
+        ("enhance", "enhanceSkipped", "Face enhancements skipped by Keystone, by reason."),
+        ("stt", "sttSkipped", "Speech-to-text jobs skipped by Keystone, by reason."),
+    ):
+        out.family(
+            f"keystone_{service}_skipped_total",
+            "counter",
+            help_text,
+            [({"reason": reason}, count) for reason, count in sorted(_sub(worker, key).items())],
+        )
     out.gauge(
         "keystone_caption_consecutive_failures",
         "Caption jobs failed in a row since the last success.",

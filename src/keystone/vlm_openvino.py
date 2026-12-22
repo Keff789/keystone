@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -181,6 +182,36 @@ def _device_failure(exc: Exception) -> bool:
 
     message = str(exc)
     return is_device_lost_error(message) or bool(_OUT_OF_MEMORY_RE.search(message))
+
+
+def _perf_summary(result: Any) -> str:
+    # Metrics are optional and individual getters can vary by OpenVINO GenAI version.
+    metrics = None
+    with suppress(Exception):
+        metrics = getattr(result, "perf_metrics", None)
+    if metrics is None:
+        return ""
+    fields = []
+    for key, getter, unit in (
+        ("generate", "get_generate_duration", "ms"),
+        ("vision", "get_vision_encoding_duration", "ms"),
+        ("embed", "get_prepare_embeddings_duration", "ms"),
+        ("ttft", "get_ttft", "ms"),
+        ("tpot", "get_tpot", "ms"),
+        ("throughput", "get_throughput", "tok/s"),
+    ):
+        with suppress(Exception):
+            value = getattr(metrics, getter)().mean
+            fields.append(f" {key}={value:.1f}{unit}")
+    input_tokens = output_tokens = None
+    with suppress(Exception):
+        input_tokens = int(metrics.get_num_input_tokens())
+    with suppress(Exception):
+        output_tokens = int(metrics.get_num_generated_tokens())
+    if input_tokens is not None or output_tokens is not None:
+        fields.append(f" tokens={input_tokens if input_tokens is not None else '?'}/"
+                      f"{output_tokens if output_tokens is not None else '?'}")
+    return "".join(fields)
 
 
 class _Cancelled(Exception):
@@ -354,7 +385,7 @@ class OpenVinoCaptioner:
         Image.new("RGB", _WARMUP_SIZE, (40, 40, 40)).save(buf, format="JPEG")
         schema = {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}
         tensors = self._tensors([buf.getvalue()])
-        self._run(session, "Return JSON.", "Describe this image.", tensors, schema, 32, self._closing)
+        self._run(session, "Return JSON.", "Describe this image.", tensors, schema, 32, self._closing, watch_hang=True)
 
     # -- generation ----------------------------------------------------------------------------
     async def generate(
@@ -451,7 +482,7 @@ class OpenVinoCaptioner:
 
     def _run(
         self, session: Any, system: str, user: str, tensors: list[Any], schema: dict[str, Any] | None,
-        max_tokens: int, cancel: threading.Event,
+        max_tokens: int, cancel: threading.Event, *, watch_hang: bool = False,
     ) -> str:
         import openvino_genai as og
 
@@ -472,19 +503,33 @@ class OpenVinoCaptioner:
         def streamer(_text: str) -> Any:
             return (og.StreamingStatus.CANCEL if cancel.is_set() else og.StreamingStatus.RUNNING).value
 
+        # Warm-up uses the shared GPU hang watchdog; live captions use the cancellation grace timer.
+        run_kwargs = {} if watch_hang else {"hang_timeout_s": None}
+        started = time.monotonic()
         try:
-            result = session.run(system, user, tensors, config, streamer)
+            result = session.run(system, user, tensors, config, streamer, **run_kwargs)
         except Exception as exc:
             if not structured or cancel.is_set() or _device_failure(exc):
                 raise
             LOG.warning("Structured generation failed (%s); retrying without a schema", exc)
             config.structured_output_config = None
-            result = session.run(system, user, tensors, config, streamer)
+            result = session.run(system, user, tensors, config, streamer, **run_kwargs)
             self.structured = False  # only once the schema-less run worked: the grammar was the problem
+            structured = False
+        wall_ms = (time.monotonic() - started) * 1000
         if cancel.is_set():
             raise _Cancelled()
         texts = getattr(result, "texts", None)
-        return str(texts[0] if texts else result)
+        text = str(texts[0] if texts else result)
+        if LOG.isEnabledFor(logging.DEBUG):
+            from .ort_runtime import extract_openvino_device
+
+            LOG.debug(
+                "OpenVINO caption model=%s device=%s wall=%.1fms structured=%s chars=%d%s",
+                self.model, extract_openvino_device(session.provider), wall_ms, structured, len(text),
+                _perf_summary(result),
+            )
+        return text
 
     # -- lifecycle and status ------------------------------------------------------------------
     def begin_shutdown(self) -> None:

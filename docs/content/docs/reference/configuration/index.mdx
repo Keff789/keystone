@@ -108,7 +108,7 @@ These names don't follow the pattern:
 
 - An empty variable is ignored, so a blank template field keeps the `config.yaml` value. On Unraid, leave optional fields blank to use the matching values from `config.yaml`.
 - Booleans: `1`, `true`, `yes` and `on` (any case) mean true. Any other value means false. The `KEYSTONE_SEARCH_TRANSLATION_ENABLED` and `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` booleans accept only `1`, `true`, `yes`, `on`, `0`, `false`, `no` or `off`, and stop Keystone otherwise.
-- Lists are comma-separated: `KEYSTONE_CONTROLLER_TRUSTED_PEERS`, `KEYSTONE_VISION_CAPTION_OBJECT_TYPES`, `KEYSTONE_VISION_ALLOWED_CAMERAS`, `KEYSTONE_ACCEL_CPU_MODELS`, `KEYSTONE_LPR_PLATE_FORMATS`, `KEYSTONE_WEB_ALLOWED_CLIENTS` and `KEYSTONE_AIPORT_MOTION_CROP_TYPES`, which also accepts a YAML list such as `[animal, person]`. The animal prompt variables take a YAML list, for example `KEYSTONE_AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS='["a photo of a bird", "a photo of a deer"]'`.
+- Lists are comma-separated: `KEYSTONE_CONTROLLER_TRUSTED_PEERS`, `KEYSTONE_VISION_CAPTION_OBJECT_TYPES`, `KEYSTONE_VISION_ALLOWED_CAMERAS`, `KEYSTONE_ENHANCE_ALLOWED_CAMERAS`, `KEYSTONE_STT_ALLOWED_CAMERAS`, `KEYSTONE_ACCEL_CPU_MODELS`, `KEYSTONE_LPR_PLATE_FORMATS`, `KEYSTONE_WEB_ALLOWED_CLIENTS`, `KEYSTONE_WEB_EXTERNAL_ORIGINS` and `KEYSTONE_AIPORT_MOTION_CROP_TYPES`, which also accepts a YAML list such as `[animal, person]`. The animal prompt variables take a YAML list, for example `KEYSTONE_AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS='["a photo of a bird", "a photo of a deer"]'`.
 - Unraid sends a dropdown's whole option list when its value is empty, as older templates' blank-first provider fields did. Keystone ignores a value containing `|` for boolean variables and for `KEYSTONE_VISION_PROVIDER`, `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_FFMPEG_HWACCEL` and `KEYSTONE_WEB_BIND_HOST`, and logs `Ignoring KEYSTONE_... because its value looks like an Unraid option list. Using <key> from config.yaml.` (or `from its default.`).
 
 **Startup log.** `keystone run` logs one line for each variable that changes a value, naming the key, the variable and the value it replaced:
@@ -305,6 +305,7 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_FACES_PROPAGATION_COMPANION_MIN_SIMILARITY` | `faces.propagation_companion_min_similarity` | number |
 | `KEYSTONE_FACES_NATIVE_PROTECT` | `faces.native_protect` | boolean |
 | `KEYSTONE_ENHANCE_ENABLED` | `enhance.enabled` | boolean |
+| `KEYSTONE_ENHANCE_ALLOWED_CAMERAS` | `enhance.allowed_cameras` | comma-separated list |
 | `KEYSTONE_ENHANCE_BACKEND` | `enhance.backend` | text |
 | `KEYSTONE_ENHANCE_MODEL_DIR` | `enhance.model_dir` | text |
 | `KEYSTONE_ENHANCE_AUTO_DOWNLOAD` | `enhance.auto_download` | boolean |
@@ -314,6 +315,7 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_ENHANCE_JPEG_QUALITY` | `enhance.jpeg_quality` | integer |
 | `KEYSTONE_ENHANCE_IDLE_UNLOAD_SECONDS` | `enhance.idle_unload_seconds` | integer |
 | `KEYSTONE_STT_ENABLED` | `stt.enabled` | boolean |
+| `KEYSTONE_STT_ALLOWED_CAMERAS` | `stt.allowed_cameras` | comma-separated list |
 | `KEYSTONE_STT_BACKEND` | `stt.backend` | text |
 | `KEYSTONE_STT_MODEL` | `stt.model` | text |
 | `KEYSTONE_STT_QUANTIZATION` | `stt.quantization` | text |
@@ -358,6 +360,7 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_WEB_BIND_HOST` | `web.bind_host` | text |
 | `KEYSTONE_WEB_PORT` | `web.port` | integer |
 | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | `web.external_origin` | HTTPS origin |
+| `KEYSTONE_WEB_EXTERNAL_ORIGINS` | `web.external_origins` | comma-separated list |
 | `KEYSTONE_WEB_ALLOWED_CLIENTS` | `web.allowed_clients` | comma-separated list |
 
 </Accordion>

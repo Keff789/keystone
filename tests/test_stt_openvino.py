@@ -2,10 +2,13 @@ import asyncio
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+from keystone_perception.vlm import CameraNotAllowedError
 
+from keystone import stt_openvino
 from keystone.config import Config, SttConfig
 from keystone.stt import (
     SAMPLE_RATE,
@@ -75,6 +78,38 @@ def test_openvino_requires_explicit_directory_when_enabled():
     config.stt.model_dir = "/models/whisper"
     config.validate_stt()
     assert SttConfig().backend == "onnx"
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"camera_id": "cam-indoor"}])
+async def test_openvino_camera_allowlist_precedes_model_loading(tmp_path, kwargs):
+    transcriber = OpenVinoWhisperTranscriber(
+        SttConfig(model_dir=str(tmp_path), auto_download=False, allowed_cameras=["CAM-OUTDOOR"]),
+        None,
+        vad_model_dir=tmp_path,
+    )
+    try:
+        with pytest.raises(CameraNotAllowedError, match="speech-to-text"):
+            await transcriber.transcribe(np.zeros(SAMPLE_RATE), **kwargs)
+        assert transcriber.last_error is None
+        assert transcriber.transcriptions == 0
+        assert not transcriber.status()["ready"]
+    finally:
+        await transcriber.close()
+
+
+@pytest.mark.parametrize(("timeout", "hang_options"), [(60.0, {}), (75.0, {"hang_timeout_s": 135.0})])
+async def test_openvino_hang_timeout_allows_long_speech_budget(fake_runtime, monkeypatch, timeout, hang_options):
+    transcriber = make_backend(fake_runtime, [], monkeypatch)
+    transcriber.config.timeout_seconds = timeout
+    try:
+        with patch.object(stt_openvino, "guard_session", wraps=stt_openvino.guard_session) as guard:
+            await transcriber.prepare()
+        guard.assert_called_once()
+        assert guard.call_args.kwargs == {
+            "label": transcriber.label, "provider": "OpenVINOExecutionProvider(GPU)", **hang_options,
+        }
+    finally:
+        await transcriber.close()
 
 
 async def test_openvino_skips_isolated_noise_before_gpu(fake_runtime, monkeypatch):

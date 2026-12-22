@@ -102,10 +102,8 @@ With `onnxruntime-openvino 1.24` / OpenVINO 2025.4, OpenVINO's `AUTO` plugin str
 
 ### Automatic recovery [#gpu-recovery]
 
-If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`):
-
-1. After 3 device-lost errors within 2 minutes, Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context.
-   The built-in caption model (`vision.provider: openvino`) restarts the same way if a caption stays stuck in the GPU driver for 2 minutes after its time limit, for example after an i915 `Fence expiration time out` in the kernel log. Until then, the dashboard shows the caption model as failed and new captions fail at once instead of waiting their turn.
+1. Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh GPU context. This happens after 3 device-lost errors within 2 minutes (for example `CL_OUT_OF_RESOURCES` after a GPU reset), or when any OpenVINO GPU model gets stuck in the driver (for example after an i915 `Fence expiration time out`).
+   Most models use a 2-minute limit per inference call. The built-in caption model (`vision.provider: openvino`) uses the same 2-minute limit during warm-up and gets 2 minutes after its caption time limit for live captions. Native OpenVINO speech recognition with `stt.timeout_seconds` above 60 gets its configured time limit plus 1 minute. Once a hang is detected, the dashboard reports the model as failing.
 2. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended.
 
 A manual restart clears that history and retries the GPU:

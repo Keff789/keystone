@@ -82,6 +82,16 @@ def test_render_metrics_exposes_zero_and_nonzero_caption_skips() -> None:
         assert samples['keystone_captions_skipped_total{reason="object_type"}'] == object_type
 
 
+def test_render_metrics_exposes_zero_and_nonzero_enhance_and_stt_skips() -> None:
+    for enhance, stt in ((0, 3), (2, 0)):
+        text = render_metrics({"worker": {"enhanceSkipped": {"camera": enhance}, "sttSkipped": {"camera": stt}}})
+        samples = _samples(text)
+        for service, count in (("enhance", enhance), ("stt", stt)):
+            name = f"keystone_{service}_skipped_total"
+            assert f"# TYPE {name} counter" in text
+            assert samples[f'{name}{{reason="camera"}}'] == count
+
+
 def test_render_metrics_skips_missing_values_and_declares_each_family_once() -> None:
     text = render_metrics(STATUS)
     samples = _samples(text)

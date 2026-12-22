@@ -1,4 +1,6 @@
 import json
+import struct
+import zlib
 from io import BytesIO
 from unittest.mock import Mock
 
@@ -125,6 +127,119 @@ async def test_animal_review_origin(shadow, proxied):
             assert await post("http://dashboard.example", **review) == 403
         else:
             assert await post("https://dashboard.example", **review, **{"X-Forwarded-Proto": "https"}) == 403
+
+
+async def test_animal_review_accepts_every_configured_origin(shadow):
+    """Remote HTTPS and local HTTP URLs of the same dashboard can both edit (issue #457)."""
+    shadow.config.web.external_origin = "https://dashboard.example"
+    shadow.config.web.external_origins = ["http://192.0.2.10:8088", "https://ha.example:8443"]
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        async def post(origin, **headers):
+            response = await client.post(
+                "/api/animals", headers={"Origin": origin, **headers},
+                json={"action": "create", "name": "Maple", "species": "cat"},
+            )
+            return response.status
+
+        review = {"X-Keystone-Review": "1"}
+        for origin in ("https://dashboard.example", "http://192.0.2.10:8088", "https://ha.example:8443"):
+            assert await post(origin, **review) == 200
+            assert await post(origin) == 403  # the review header is still required
+        for origin in (
+            "http://dashboard.example",  # same host, other scheme
+            "https://dashboard.example:8443",  # same host, other port
+            "http://192.0.2.10",  # other port
+            "https://192.0.2.10:8088",  # other scheme
+            "https://other.example",
+            "null",
+        ):
+            assert await post(origin, **review) == 403
+        spoofed = {"Forwarded": "host=other.example;proto=https", "X-Forwarded-Host": "other.example"}
+        assert await post("https://other.example", **review, **spoofed) == 403
+
+
+async def test_animal_review_origins_behind_prefixed_proxy(shadow):
+    """A proxy path prefix never reaches the Origin header, so only scheme, host and port matter."""
+    shadow.config.web.external_origins = ["https://remote.example", "http://192.0.2.10:8123"]
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        for origin in ("https://remote.example", "http://192.0.2.10:8123"):
+            response = await client.post(
+                "/api/animals",
+                headers={
+                    "Origin": origin,
+                    "X-Keystone-Review": "1",
+                    "Referer": f"{origin}/api/hassio_ingress/session/",
+                    "X-Ingress-Path": "/api/hassio_ingress/session",
+                },
+                json={"action": "create", "name": origin, "species": "cat"},
+            )
+            assert response.status == 200
+
+
+async def test_animal_review_origins_list_alone_replaces_same_origin_fallback(shadow):
+    shadow.config.web.external_origins = ["https://dashboard.example"]
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        async def post(origin):
+            response = await client.post(
+                "/api/animals", headers={"Host": "local.example", "Origin": origin, "X-Keystone-Review": "1"},
+                json={"action": "create", "name": "Maple", "species": "cat"},
+            )
+            return response.status
+
+        assert await post("https://dashboard.example") == 200
+        assert await post("http://local.example") == 403
+        assert await post("") == 403  # an empty Origin header is not the same as a missing one
+
+
+async def test_animal_review_missing_origin_still_needs_review_header(shadow):
+    shadow.config.web.external_origins = ["https://dashboard.example"]
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        body = {"action": "create", "name": "Maple", "species": "cat"}
+        assert (await client.post("/api/animals", json=body)).status == 403
+        assert (await client.post("/api/animals", headers={"X-Keystone-Review": "1"}, json=body)).status == 200
+
+
+def _oversized_png() -> bytes:
+    """A valid PNG whose header claims 20000x20000 px, past Pillow's decompression-bomb limit.
+
+    Pillow raises DecompressionBombError (an Exception, not a ValueError) from Image.open()
+    for this header, before any pixel data is read.
+    """
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_upload_rejects_decompression_bomb_header(shadow):
+    with pytest.raises(ValueError, match="Image too large"):
+        shadow.upload("any-animal", _oversized_png())
+
+
+async def test_oversized_image_header_returns_400(shadow):
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        created = await client.post(
+            "/api/animals",
+            headers={"X-Keystone-Review": "1"},
+            json={"action": "create", "name": "Maple", "species": "cat"},
+        )
+        key = (await created.json())["animals"][0]["id"]
+        response = await client.post(
+            f"/api/animals/{key}/photo", headers={"X-Keystone-Review": "1"}, data=_oversized_png()
+        )
+        assert response.status == 400
 
 
 async def test_network_allowlist_applies_to_animals(shadow):

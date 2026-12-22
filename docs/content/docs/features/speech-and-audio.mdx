@@ -51,6 +51,8 @@ Enable **Speech** audio detection on audio-capable cameras. On cameras paired to
 
 Local CPU inference needs no extra packages. Cameras without a microphone return an empty transcript instead of stalling. The default `whisper-base` adds about 0.3 GB of RAM and transcribes a 30-second clip in under 1 second on a CPU; `whisper-small` uses about 1 GB. To run the local Whisper encoder on an NVIDIA GPU, see [Whisper on CUDA](/docs/hardware/nvidia/#whisper).
 
+Set `stt.allowed_cameras` to the Protect camera IDs eligible for transcription, for example `[cam_front_door, cam_driveway]`. An empty list or YAML `null` leaves transcription unrestricted by camera. Matching ignores case, colons, and hyphens. For an unlisted camera, Keystone returns an empty transcript to Protect without fetching audio or sending it to a transcription provider. Use `KEYSTONE_STT_ALLOWED_CAMERAS` with a comma-separated list to override YAML. The Speech-to-Text allowlist is independent of face enhancement and AI captions.
+
 ### Use a transcription server or hosted API [#stt-openai]
 
 The `openai` backend posts audio to `/v1/audio/transcriptions` on an OpenAI-compatible server, such as speaches, a whisper.cpp server or OpenAI. For GPT transcription models that return text without timestamps, opt in to voiced windows:
@@ -81,6 +83,7 @@ OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. See 
 | Key | Default | What it does |
 | --- | --- | --- |
 | `enabled` | `false` | Turns Speech-to-Text on. |
+| `allowed_cameras` | `[]` | Protect camera IDs eligible for transcription, as a list or comma-separated string. |
 | `backend` | `onnx` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`). |
 | `model` | `whisper-base` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small`. `openai`: the server's model ID. |
 | `quantization` | `int8` | `onnx`: `int8` (base about 77 MB, about 0.3 GiB RAM) or `fp32`. |
